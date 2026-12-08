@@ -1,4 +1,5 @@
 // The offers the door lists: each listed host's own `GET /v1/offer`, kept fresh.
+import { FIRST_TICK_GRACE_MS } from '../lease.js';
 import { MAX_INTERVAL_SECONDS, offerFromJson } from '../offer.js';
 import type { Offer } from '../types.js';
 import { hostIdOf, normalizeHostUrl, type HostRegistry } from './hosts.js';
@@ -11,17 +12,18 @@ export const OFFER_KEEP_MS = 10 * 60_000;
 export const LISTED_INTERVAL_SECONDS = 3600;
 
 /** Why the door refuses a host's offer. */
-export type OfferRefusal = `status_${number}` | 'pay_to' | 'unparseable' | 'url_mismatch' | 'open_price' | 'status_price' | 'interval';
+export type OfferRefusal = `status_${number}` | 'pay_to' | 'unparseable' | 'url_mismatch' | 'open_price' | 'status_price' | 'interval' | 'grace';
 
 /**
  * A host's offer from `GET {url}/v1/offer`, where `url` is the host's normalized URL, or why it is refused: a
  * non-200 answer, a payTo that is not an address, one that does not parse, one that names another host (its
- * `url` or `hostId`), one that prices an open or a status read (the door pays ticks only), or one whose tick
- * is not one hour (the door prices a tick as an hour everywhere, so a shorter tick is not a cheaper hour).
+ * `url` or `hostId`), one that prices an open or a status read (the door pays ticks only), one whose tick
+ * is not one hour (the door prices a tick as an hour everywhere, so a shorter tick is not a cheaper hour),
+ * or one whose first-tick grace exceeds what the host enforces (FIRST_TICK_GRACE_MS): a tenant who trusts
+ * the advertised grace would lose the lease at the enforced bound.
  * Throws when the fetch does.
  */
-export async function checkHostOffer(url: string, f: typeof fetch): Promise<Offer | { refused: OfferRefusal }> {
-  const res = await f(`${url}/v1/offer`, { headers: { accept: 'application/json' } });
+export async function checkHostOffer(url: string, f: typeof fetch): Promise<Offer | { refused: OfferRefusal }> {  const res = await f(`${url}/v1/offer`, { headers: { accept: 'application/json' } });
   const text = await res.text();
   if (res.status !== 200) return { refused: `status_${res.status}` };
   let raw: unknown;
@@ -42,6 +44,10 @@ export async function checkHostOffer(url: string, f: typeof fetch): Promise<Offe
   if (o.openPrice !== 0n) return { refused: 'open_price' };
   if (o.statusPrice !== 0n) return { refused: 'status_price' };
   if (o.intervalSeconds !== LISTED_INTERVAL_SECONDS) return { refused: 'interval' };
+  // A host advertising more grace than it enforces would strand a tenant who schedules the first tick
+  // (wallet prompt included) inside the advertised window: due() still closes the lease at
+  // FIRST_TICK_GRACE_MS. A smaller grace is merely conservative, so it stays listed.
+  if (o.firstTickGraceSeconds > FIRST_TICK_GRACE_MS / 1000) return { refused: 'grace' };
   return o;
 }
 

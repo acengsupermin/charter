@@ -44,6 +44,25 @@ test('checkHostOffer refuses an offer whose tick is not one hour', async () => {
   assert.deepEqual(await checkHostOffer(URL_A, answer(offerToJson(offerOf(URL_A)))), offerOf(URL_A));
 });
 
+/** The host closes an awaiting_first_tick lease at FIRST_TICK_GRACE_MS (90 s) whatever the offer says. */
+test('checkHostOffer refuses an offer whose first-tick grace exceeds the 90 s the host enforces', async () => {
+  for (const firstTickGraceSeconds of [91, 3600]) {
+    assert.deepEqual(
+      await checkHostOffer(URL_A, answer(offerToJson(offerOf(URL_A, { firstTickGraceSeconds })))),
+      { refused: 'grace' },
+      `firstTickGraceSeconds ${firstTickGraceSeconds}`,
+    );
+  }
+  // The enforced bound itself, and a smaller (merely conservative) grace, stay listed.
+  for (const firstTickGraceSeconds of [90, 1]) {
+    assert.deepEqual(
+      await checkHostOffer(URL_A, answer(offerToJson(offerOf(URL_A, { firstTickGraceSeconds })))),
+      offerOf(URL_A, { firstTickGraceSeconds }),
+      `firstTickGraceSeconds ${firstTickGraceSeconds}`,
+    );
+  }
+});
+
 test('listedOffers: listed hosts only, refetched at most every 60 s; a failing host keeps its offer 10 minutes, then is hidden until it answers', async () => {
   const reg = new HostRegistry(join(mkdtempSync(join(tmpdir(), 'hostoffers-')), 'hosts.json'));
   const clock = { t: 1_000_000 };
