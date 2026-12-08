@@ -817,6 +817,45 @@ test('loadState reads a state file written before judgeAttempts, daySpend and ho
   }
 });
 
+test('loadState: a grant with a mistyped home, pending, or renewedByGrantee throws', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fund-state-'));
+  const file = join(dir, 'state.json');
+  const id = hex();
+  const good = {
+    grants: { [id]: { grantId: id, fundTicks: 1, reopened: false } },
+    spend: { day: '2026-12-08', micro: '0' },
+    stopAll: false,
+    stopped: [],
+  };
+  // the issue's probe, all three mistyped at once
+  const probe = { ...good, grants: { [id]: { ...good.grants[id], home: { sshKeys: 'ssh-ed25519 AAAA', image: 123 }, pending: 'oops', renewedByGrantee: 'yes' } } };
+  writeFileSync(file, JSON.stringify(probe));
+  assert.throws(() => loadState(file), /not valid \(grant .* home\)/);
+  const badGrants = [
+    { home: 'not-an-object' },
+    { home: { sshKeys: 'ssh-ed25519 AAAA', image: 'charter-home' } },
+    { home: { sshKeys: ['ssh-ed25519 AAAA', 7], image: 'charter-home' } },
+    { home: { sshKeys: ['ssh-ed25519 AAAA'] } },
+    { home: { sshKeys: ['ssh-ed25519 AAAA'], image: 123 } },
+    { pending: 'oops' },
+    { pending: { state: 'bogus' } },
+    { pending: { leaseId: 42 } },
+    { pending: { paidHours: -1 } },
+    { pending: { paidHours: 1.5 } },
+    { pending: { renewedByGrantee: 'yes' } },
+    { renewedByGrantee: 'yes' },
+    { renewedByGrantee: 1 },
+  ];
+  for (const bad of badGrants) {
+    writeFileSync(file, JSON.stringify({ ...good, grants: { [id]: { ...good.grants[id], ...bad } } }));
+    assert.throws(() => loadState(file), /not valid/, JSON.stringify(bad));
+  }
+  // well-typed values still load
+  const ok = { ...good, grants: { [id]: { ...good.grants[id], home: { sshKeys: ['ssh-ed25519 AAAA'], image: 'charter-home' }, pending: { state: 'active', leaseId: hex(), paidHours: 1, renewedByGrantee: true }, renewedByGrantee: false } } };
+  writeFileSync(file, JSON.stringify(ok));
+  assert.deepEqual(loadState(file), { ...ok, judgeAttempts: {} });
+});
+
 test('a deployed fund with a pre-upgrade state keeps paying where it left off', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'fund-state-'));
   const file = join(dir, 'state.json');

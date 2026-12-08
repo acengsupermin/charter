@@ -2,7 +2,7 @@
 // what keeps the fund from paying twice, so a broken one stops the fund rather than starting it fresh.
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import type { GrantState } from '../door/grants.js';
+import { ALLOWED_MOVES, type GrantState } from '../door/grants.js';
 
 /** A change the fund still has to post to the door (`POST /v1/fund/grants/:id`). */
 export interface DoorPatch {
@@ -104,6 +104,17 @@ function check(s: unknown): string | undefined {
     if (h !== undefined && !(isObj(h) && typeof h.leaseId === 'string' && isCount(h.index))) return `grant ${id} hostPaid`;
     const d = g.daySpend;
     if (d !== undefined && !(isObj(d) && typeof d.day === 'string' && typeof d.micro === 'string' && /^\d+$/.test(d.micro))) return `grant ${id} daySpend`;
+    const home = g.home;
+    if (home !== undefined && !(isObj(home) && Array.isArray(home.sshKeys) && home.sshKeys.every((x) => typeof x === 'string') && typeof home.image === 'string')) return `grant ${id} home`;
+    if (g.renewedByGrantee !== undefined && typeof g.renewedByGrantee !== 'boolean') return `grant ${id} renewedByGrantee`;
+    const p = g.pending;
+    if (p !== undefined) {
+      if (!isObj(p)) return `grant ${id} pending`;
+      if (p.state !== undefined && (typeof p.state !== 'string' || !Object.keys(ALLOWED_MOVES).includes(p.state))) return `grant ${id} pending`;
+      if (p.leaseId !== undefined && typeof p.leaseId !== 'string') return `grant ${id} pending`;
+      if (p.paidHours !== undefined && !isCount(p.paidHours)) return `grant ${id} pending`;
+      if (p.renewedByGrantee !== undefined && typeof p.renewedByGrantee !== 'boolean') return `grant ${id} pending`;
+    }
   }
   const j = s.judgeAttempts;
   if (j !== undefined && !(isObj(j) && Object.values(j).every(isCount))) return 'judgeAttempts';
