@@ -847,6 +847,19 @@ test('removeHome retires the onion, removes the volume, the directory and the re
   await t.r.removeHome(HOME_ID);
 });
 
+test('removeHome bounds the loop-device lookup', async () => {
+  const t = await homeSetup();
+  await t.r.ensureHome(HOME_ID);
+  const lookup = t.home.tools.losetup;
+  t.home.tools.losetup = async (args, env, opts) => {
+    if (args[0] === '-j') {
+      assert.equal(opts?.timeoutMs, 30_000, 'removal lookup needs a 30-second deadline');
+    }
+    return lookup(args, env);
+  };
+  await t.r.removeHome(HOME_ID);
+});
+
 test('an ensureHome that arrives mid-removal waits for it and builds a fresh disk', async () => {
   let release!: () => void;
   const gate = new Promise<void>((res) => (release = res));

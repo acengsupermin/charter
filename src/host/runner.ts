@@ -347,7 +347,7 @@ export function dockerRunner(opts: {
   }
 
   async function detachAttached(h: HomeRunnerOpts, disk: string): Promise<void> {
-    const j = await h.tools.losetup(['-j', disk], {});
+    const j = await h.tools.losetup(['-j', disk], {}, { timeoutMs: CONTROL_PLANE_TIMEOUT_MS });
     const dev = j.code === 0 ? loopDevice(j.stdout) : undefined;
     if (dev) await detachDisk(h.tools.losetup, dev);
   }
