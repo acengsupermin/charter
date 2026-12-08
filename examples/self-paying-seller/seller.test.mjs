@@ -8,7 +8,7 @@ import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { privateKeyToAccount } from "viem/accounts";
-import { createSeller, NETWORK, protectedRoutes, sellerAddress, keyFile } from "./server.mjs";
+import { createSeller, NETWORK, protectedRoutes, sellerAddress, keyFile, sellerConfig, DEFAULT_PORT, DEFAULT_RENT_PER_HOUR } from "./server.mjs";
 import { buy } from "./buyer.mjs";
 import { breakEvenCallsPerHour, rentPerHourFromOffer, units, cheapestHttpHomeOffer, breakEvenTable } from "./breakeven.mjs";
 
@@ -52,6 +52,23 @@ test("break-even maths", () => {
   const offers = [{ offerId: "a", tickPrice: "9000", intervalSeconds: 3600, home: {} }, { offerId: "b", tickPrice: "12000", intervalSeconds: 3600, home: { http: true } }];
   assert.equal(cheapestHttpHomeOffer(offers).offerId, "b");
   assert.equal(cheapestHttpHomeOffer([offers[0]]), undefined);
+});
+
+test("sellerConfig defaults only when unset and rejects empty or typo'd values", () => {
+  assert.deepEqual(sellerConfig({}), { port: DEFAULT_PORT, rentPerHour: DEFAULT_RENT_PER_HOUR });
+  assert.deepEqual(sellerConfig({ SELLER_PORT: "9090", SELLER_RENT_PER_HOUR: "0.02" }), { port: 9090, rentPerHour: 0.02 });
+  // an empty expansion in a boot script must fail, not bind port 0 or report rent 0
+  assert.throws(() => sellerConfig({ SELLER_PORT: "" }), /SELLER_PORT must be a whole port 1-65535, got ""/);
+  assert.throws(() => sellerConfig({ SELLER_RENT_PER_HOUR: "" }), /SELLER_RENT_PER_HOUR must be a positive finite number, got ""/);
+  // a typo must name the variable and the value instead of a bare RangeError from listen(NaN)
+  assert.throws(() => sellerConfig({ SELLER_PORT: "808O" }), /SELLER_PORT must be a whole port 1-65535, got "808O"/);
+  assert.throws(() => sellerConfig({ SELLER_RENT_PER_HOUR: "free" }), /SELLER_RENT_PER_HOUR must be a positive finite number, got "free"/);
+  assert.throws(() => sellerConfig({ SELLER_PORT: "0" }), /SELLER_PORT/);
+  assert.throws(() => sellerConfig({ SELLER_PORT: "65536" }), /SELLER_PORT/);
+  assert.throws(() => sellerConfig({ SELLER_PORT: "8080.5" }), /SELLER_PORT/);
+  assert.throws(() => sellerConfig({ SELLER_RENT_PER_HOUR: "0" }), /SELLER_RENT_PER_HOUR/);
+  assert.throws(() => sellerConfig({ SELLER_RENT_PER_HOUR: "-1" }), /SELLER_RENT_PER_HOUR/);
+  assert.throws(() => sellerConfig({ SELLER_RENT_PER_HOUR: "Infinity" }), /SELLER_RENT_PER_HOUR/);
 });
 
 test("routes quote the seller's wallet and price", () => {
