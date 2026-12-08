@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { access, chmod, lstat, mkdir, open, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Exec } from '../exec.js';
+import { CONTROL_PLANE_TIMEOUT_MS } from '../exec.js';
 import { FETCH_IMAGE, HERMES_IMAGE, HOME_IMAGE, homeIdOf, MAX_SCRIPT_BYTES, normalizeSshKeys, PYTHON_IMAGE } from '../jobs.js';
 import type { HomeAccess, JobSpec } from '../types.js';
 import { onionHostname, publishHiddenService, retireHiddenService, type AnonDeps } from './anon.js';
@@ -86,7 +87,7 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const HOME_ID = /^[0-9a-f]{16}$/;
 
 /** A hung dockerd must not stall reconcile: `ready` gives up on `docker info` after this. */
-export const READY_TIMEOUT_MS = 30_000;
+export const READY_TIMEOUT_MS = CONTROL_PLANE_TIMEOUT_MS;
 
 /** What a job image may be given and how it is fenced in. */
 export interface JobProfile {
@@ -272,6 +273,13 @@ export function dockerRunner(opts: {
 }): Runner {
   const { exec, outRoot, allow, proxy, runtime } = opts;
   const docker = (args: string[]) => exec(args, {});
+  /**
+   * Control-plane docker calls only: bounded, so one wedged dockerd cannot hang the
+   * window tick, the home chain, or boot reconcile. `docker wait` and the seed run
+   * stay on the unbounded `docker` above: a job may run long, and the seed copies
+   * 15,000 files.
+   */
+  const dockerCp = (args: string[]) => exec(args, {}, { timeoutMs: CONTROL_PLANE_TIMEOUT_MS });
   const needHome = (): HomeRunnerOpts => {
     if (!opts.home) throw new RunnerError('image_not_allowed', 'a home image');
     return opts.home;
@@ -425,12 +433,12 @@ export function dockerRunner(opts: {
       }
       argv.push(...env, job.image);
 
-      const r = await docker(argv);
+      const r = await dockerCp(argv);
       if (r.code !== 0) throw new RunnerError('boot_failed', r.stderr.trim());
     },
 
     async start(leaseId) {
-      const r = await docker(['start', name(leaseId)]);
+      const r = await dockerCp(['start', name(leaseId)]);
       if (r.code !== 0) throw new RunnerError('boot_failed', `start: ${r.stderr.trim()}`);
     },
 
@@ -444,7 +452,7 @@ export function dockerRunner(opts: {
     },
 
     async stop(leaseId) {
-      await docker(['rm', '-f', name(leaseId)]);
+      await dockerCp(['rm', '-f', name(leaseId)]);
     },
 
     async output(leaseId) {
@@ -470,7 +478,7 @@ export function dockerRunner(opts: {
     },
 
     async alive(leaseId) {
-      const r = await docker(['inspect', '-f', '{{.State.Running}}', name(leaseId)]);
+      const r = await dockerCp(['inspect', '-f', '{{.State.Running}}', name(leaseId)]);
       const out = r.stdout.trim();
       if (r.code === 0 && (out === 'true' || out === 'false')) return out === 'true';
       // Docker 29 prints `error: no such object: <name>`; older ones capitalise it.
@@ -485,8 +493,13 @@ export function dockerRunner(opts: {
         timer = setTimeout(() => res(false), opts.readyTimeoutMs ?? READY_TIMEOUT_MS);
       });
       try {
-        // On timeout the docker client is left to exit on its own; the answer is false either way.
-        return await Promise.race([docker(['info']).then((r) => r.code === 0), timeout]);
+        // The bound is passed through so a wedged `docker info` child is killed, not
+        // left running as the old race alone did; the race stays so a caller whose
+        // Exec ignores the bound still answers in time.
+        return await Promise.race([
+          exec(['info'], {}, { timeoutMs: opts.readyTimeoutMs ?? READY_TIMEOUT_MS }).then((r) => r.code === 0),
+          timeout,
+        ]);
       } finally {
         clearTimeout(timer);
       }

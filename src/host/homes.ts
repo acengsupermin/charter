@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { access, readdir, stat, statfs } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { Exec } from '../exec.js';
+import { CONTROL_PLANE_TIMEOUT_MS } from '../exec.js';
 
 export interface HomeRecord {
   homeId: string;
@@ -136,7 +137,7 @@ export async function createDisk(
   // Never touch an existing image: mkfs would wipe a paid home.
   const exists = await access(file).then(() => true, () => false);
   if (exists) throw new HomeError('disk_exists', file);
-  const t = await tools.truncate(['-s', `${gib}G`, file], {});
+  const t = await tools.truncate(['-s', `${gib}G`, file], {}, { timeoutMs: CONTROL_PLANE_TIMEOUT_MS });
   if (t.code !== 0) throw new HomeError('mkfs_failed', `truncate: ${t.stderr}`);
   // In the first layout nothing in the box can chown, so the tenant uid must own the disk's root from format time.
   const m = await tools.mkfs(['-F', '-q', '-m', '0', '-E', `root_owner=${owner}`, file], {});
@@ -153,11 +154,11 @@ export function loopDevice(out: string): string | undefined {
  * options to mount(2), which has no `loop` option, so the host attaches the image itself.
  */
 export async function attachDisk(losetup: Exec, file: string): Promise<string> {
-  const j = await losetup(['-j', file], {});
+  const j = await losetup(['-j', file], {}, { timeoutMs: CONTROL_PLANE_TIMEOUT_MS });
   if (j.code !== 0) throw new HomeError('attach_failed', j.stderr.trim());
   const attached = loopDevice(j.stdout);
   if (attached) return attached;
-  const a = await losetup(['--find', '--show', file], {});
+  const a = await losetup(['--find', '--show', file], {}, { timeoutMs: CONTROL_PLANE_TIMEOUT_MS });
   if (a.code !== 0) throw new HomeError('attach_failed', a.stderr.trim());
   const dev = loopDevice(a.stdout);
   if (!dev) throw new HomeError('attach_failed', `losetup printed ${JSON.stringify(a.stdout.trim())}`);
@@ -165,22 +166,24 @@ export async function attachDisk(losetup: Exec, file: string): Promise<string> {
 }
 
 export async function detachDisk(losetup: Exec, device: string): Promise<void> {
-  await losetup(['-d', device], {});
+  await losetup(['-d', device], {}, { timeoutMs: CONTROL_PLANE_TIMEOUT_MS });
 }
 
 export async function ensureVolume(docker: Exec, name: string, device: string): Promise<void> {
-  const inspect = () => docker(['volume', 'inspect', '-f', '{{index .Options "device"}}', name], {});
+  const inspect = () =>
+    docker(['volume', 'inspect', '-f', '{{index .Options "device"}}', name], {}, { timeoutMs: CONTROL_PLANE_TIMEOUT_MS });
   const r = await inspect();
   if (r.code === 0) {
     if (r.stdout.trim() === device) return;
     // The loop number can change after a reboot: point the volume at the device the disk has now.
     // A volume still in use stays on the old device, which may now back another file: never go on.
-    const rm = await docker(['volume', 'rm', '-f', name], {});
+    const rm = await docker(['volume', 'rm', '-f', name], {}, { timeoutMs: CONTROL_PLANE_TIMEOUT_MS });
     if (rm.code !== 0) throw new HomeError('volume_failed', rm.stderr.trim());
   }
   const c = await docker(
     ['volume', 'create', '--driver', 'local', '--opt', 'type=ext4', '--opt', `device=${device}`, name],
     {},
+    { timeoutMs: CONTROL_PLANE_TIMEOUT_MS },
   );
   if (c.code !== 0) throw new HomeError('volume_failed', c.stderr.trim());
   // create returns an existing volume of the same name without comparing options: check what it made.
@@ -191,7 +194,7 @@ export async function ensureVolume(docker: Exec, name: string, device: string): 
 }
 
 export async function removeVolume(docker: Exec, name: string): Promise<void> {
-  await docker(['volume', 'rm', '-f', name], {});
+  await docker(['volume', 'rm', '-f', name], {}, { timeoutMs: CONTROL_PLANE_TIMEOUT_MS });
 }
 
 export async function freeBytes(dir: string): Promise<number> {
