@@ -59,6 +59,25 @@ test('finds a door on the first page with a single fetch', async () => {
   assert.equal(calls.length, 1);
 });
 
+test('a lookalike host sharing the door prefix does not count as listed', async () => {
+  const entries = [
+    { resource: 'https://charterhome.dev.example.com/v1/rent' },
+    { resource: 'https://charterhome.dev.evil.test/v1/rent' },
+    ...Array.from({ length: 98 }, (_, i) => other(i)),
+  ];
+  const { fetchFn } = stubCatalog([entries], { total: 100 });
+  const out = await listed({ fetchFn, door: DOOR, payTo: PAY_TO });
+  assert.equal(out, `not listed: the catalog has 100 entries for payee ${PAY_TO}, none from this door`);
+});
+
+test('a door route reached by path, query, fragment, or exact match still counts', async () => {
+  for (const suffix of ['/v1/rent', '?v=1', '#top', '']) {
+    const { fetchFn } = stubCatalog([[{ resource: `${DOOR}${suffix}` }]], { total: 1 });
+    const out = await listed({ fetchFn, door: DOOR, payTo: PAY_TO });
+    assert.match(out, /^LISTED: /, `expected LISTED for ${DOOR}${suffix}, got ${out}`);
+  }
+});
+
 test('a non-2xx catalog answer aborts with the status', async () => {
   const { fetchFn } = stubCatalog([], { status: 503 });
   assert.equal(await listed({ fetchFn, door: DOOR, payTo: PAY_TO }), 'catalog answered 503');

@@ -3,6 +3,16 @@
 export const CATALOG = 'https://facilitator.payai.network/discovery/resources';
 const PAGE = 100;
 
+/** Whether a catalog resource belongs to this door: the door URL must match at
+ * a boundary, so a lookalike host such as `https://charterhome.dev.example.com/...`
+ * does not count as listed. The character right after the door must be `/`, `?`,
+ * `#`, or end-of-string. */
+function isOwnRoute(resource, door) {
+  if (typeof resource !== 'string' || !resource.startsWith(door)) return false;
+  const next = resource[door.length];
+  return next === undefined || next === '/' || next === '?' || next === '#';
+}
+
 /** Whether the catalog lists a route of this door.
  *
  * Pages through the whole catalog (offset/limit) instead of reading only the first
@@ -29,7 +39,7 @@ export async function listed({ fetchFn = fetch, door, payTo, catalog = CATALOG }
     }
     const { items = [], pagination } = page;
     if (pagination?.total != null) total = pagination.total;
-    const mine = items.filter((i) => typeof i.resource === 'string' && i.resource.startsWith(door));
+    const mine = items.filter((i) => isOwnRoute(i.resource, door));
     if (mine.length) return `LISTED: ${mine.map((i) => i.resource).join(', ')}`;
     if (items.length === 0) break;
     offset += items.length;
