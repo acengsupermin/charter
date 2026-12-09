@@ -12,6 +12,7 @@ import { readFileSync } from 'node:fs';
 import { createPublicClient, createWalletClient, formatEther, http, parseAbi, parseEventLogs } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { base } from 'viem/chains';
+import { parseIdentityArgs } from './identity-flags.mjs';
 
 /** The identity registry's address on Base mainnet (erc-8004/erc-8004-contracts README). */
 const REGISTRY = '0x8004A169FB4a3325136EB29fA0ceB6D2e539a432';
@@ -24,8 +25,11 @@ const abi = parseAbi([
 ]);
 
 const args = process.argv.slice(2);
-const flags = new Set(args.filter((a) => a.startsWith('--')));
-const [keyFile, agentURI] = args.filter((a) => !a.startsWith('--'));
+const { flags, positionals: [keyFile, agentURI] } = parseIdentityArgs(args, {
+  usage: 'register.mjs <key file> <https agentURI> [--dry-run] [--again]',
+  knownFlags: ['--dry-run', '--again'],
+  positionalCount: 2,
+});
 if (!keyFile || !agentURI || !/^https:\/\//.test(agentURI)) {
   console.error('usage: register.mjs <key file> <https agentURI> [--dry-run] [--again]');
   process.exit(2);

@@ -11,6 +11,7 @@ import { readFileSync } from 'node:fs';
 import { createPublicClient, createWalletClient, formatEther, http, parseAbi } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { base } from 'viem/chains';
+import { parseIdentityArgs } from './identity-flags.mjs';
 
 const REGISTRY = '0x8004A169FB4a3325136EB29fA0ceB6D2e539a432';
 const abi = parseAbi([
@@ -20,8 +21,12 @@ const abi = parseAbi([
 ]);
 
 const args = process.argv.slice(2);
-const dry = args.includes('--dry-run');
-const [keyFile, id, agentURI] = args.filter((a) => !a.startsWith('--'));
+const { flags, positionals: [keyFile, id, agentURI] } = parseIdentityArgs(args, {
+  usage: 'set-uri.mjs <key file> <agentId> <https agentURI> [--dry-run]',
+  knownFlags: ['--dry-run'],
+  positionalCount: 3,
+});
+const dry = flags.has('--dry-run');
 if (!keyFile || !/^\d+$/.test(id ?? '') || !/^https:\/\//.test(agentURI ?? '')) {
   console.error('usage: set-uri.mjs <key file> <agentId> <https agentURI> [--dry-run]');
   process.exit(2);
