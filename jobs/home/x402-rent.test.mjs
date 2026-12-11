@@ -343,3 +343,70 @@ test('main list refuses an unknown or missing category with 2, before any accoun
   assert.equal(errs.length, 2);
   assert.equal(errs[0], 'category must be one of: inference, data, search, compute, agent, other');
 });
+
+/** Runs main with a stubbed global fetch, a throwaway key file, and captured console output. */
+async function runMain(argv, status, json) {
+  const { mkdtempSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { privateKeyToAccount } = await import('viem/accounts');
+  const key = '0x' + '11'.repeat(32);
+  const dir = mkdtempSync(join(tmpdir(), 'x402-list-'));
+  const keyFile = join(dir, 'x.key');
+  writeFileSync(keyFile, key + '\n');
+  const calls = [];
+  const out = [];
+  const err = [];
+  const saved = { fetch: globalThis.fetch, log: console.log, error: console.error };
+  globalThis.fetch = stubFetch(status, json, calls);
+  console.log = (l) => out.push(l);
+  console.error = (l) => err.push(l);
+  let code;
+  try {
+    code = await main(argv, { CHARTER_X402_KEY_FILE: keyFile, CHARTER_DOOR_URL: 'https://door.example' });
+  } finally {
+    globalThis.fetch = saved.fetch;
+    console.log = saved.log;
+    console.error = saved.error;
+  }
+  return { code, out, err, calls, address: privateKeyToAccount(key).address };
+}
+
+test('main list: 201 prints the listing and exits 0, sending the home wallet', async () => {
+  const r = await runMain(['list', '--category', 'data', '--lease', LEASE], 201, { listed: true, web: 'https://w.example', card: 'https://w.example/.well-known/charter-card.json' });
+  assert.equal(r.code, 0);
+  assert.deepEqual(r.out, ['listed: https://w.example (card at https://w.example/.well-known/charter-card.json)']);
+  assert.equal(r.calls[0].url, `https://door.example/v1/leases/${LEASE}/listing`);
+  assert.deepEqual(JSON.parse(r.calls[0].init.body), { category: 'data', wallet: r.address });
+});
+
+test('main list: 201 with an unparseable body prints listed alone', async () => {
+  const r = await runMain(['list', '--category', 'data', '--lease', LEASE], 201, undefined);
+  assert.equal(r.code, 0);
+  assert.deepEqual(r.out, ['listed']);
+});
+
+test('main list: wallet_not_payer prints the refusal and its hint, exits 1', async () => {
+  const r = await runMain(['list', '--category', 'data', '--lease', LEASE], 409, { error: 'wallet_not_payer', hint: 'pay one hour from this wallet first: charter-x402 renew --once' });
+  assert.equal(r.code, 1);
+  assert.deepEqual(r.err, ['listing refused 409: wallet_not_payer', 'hint: pay one hour from this wallet first: charter-x402 renew --once']);
+});
+
+test('main list: too_new prints the paid hours, exits 1', async () => {
+  const r = await runMain(['list', '--category', 'data', '--lease', LEASE], 409, { error: 'too_new', paidHours: 3, needed: 24 });
+  assert.equal(r.code, 1);
+  assert.deepEqual(r.err, ['listing refused 409: too_new', 'paid hours 3 of 24']);
+});
+
+test('main unlist: 200 prints unlisted and exits 0 with a DELETE', async () => {
+  const r = await runMain(['unlist', '--lease', LEASE], 200, { listed: false });
+  assert.equal(r.code, 0);
+  assert.deepEqual(r.out, ['unlisted']);
+  assert.equal(r.calls[0].init.method, 'DELETE');
+});
+
+test('main unlist: a refusal prints it and exits 1', async () => {
+  const r = await runMain(['unlist', '--lease', LEASE], 404, { error: 'not_listed' });
+  assert.equal(r.code, 1);
+  assert.deepEqual(r.err, ['unlist refused 404: not_listed']);
+});

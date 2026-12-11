@@ -363,7 +363,7 @@ export async function main(argv, env) {
     const wallet = (await account(env, true)).address;
     const r = await listHome({ door, leaseId, category: f.category, wallet }, { fetch });
     if (r.status === 201) {
-      console.log(`listed: ${r.body?.web} (card at ${r.body?.card})`);
+      console.log(r.body?.web && r.body?.card ? `listed: ${r.body.web} (card at ${r.body.card})` : 'listed');
       return 0;
     }
     console.error(`listing refused ${r.status}: ${r.body?.error}`);
