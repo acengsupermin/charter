@@ -352,9 +352,11 @@ async function main(): Promise<void> {
   );
   webTimer.unref();
   // Hourly, and once a minute after start so a restarted door does not wait: each listing's card is read, and a
-  // listing whose lease ended or whose card failed for 24 hours comes down.
-  const residentsPass = (): void =>
+  // listing whose lease ended or whose card failed for 24 hours comes down. The pass after start skips liveness:
+  // a door that was down saw no ticks.
+  const residentsPass = (skipLiveness = false): void =>
     void checkResidents({
+      skipLiveness,
       store: residentStore,
       lease: (id) => ledger.get(id),
       webOff: (homeId) => webBlocks.blocked(homeId) || grants.homeIdOnGrant(homeId),
@@ -362,8 +364,8 @@ async function main(): Promise<void> {
       now: Date.now,
       log: (m) => console.log(`charter-door: ${m}`),
     }).catch((e: unknown) => console.error(`charter-door residents check: ${e instanceof Error ? e.message : String(e)}`));
-  setInterval(residentsPass, 3_600_000).unref();
-  setTimeout(residentsPass, 60_000).unref();
+  setInterval(() => residentsPass(), 3_600_000).unref();
+  setTimeout(() => residentsPass(true), 60_000).unref();
   await new Promise<void>((resolve) => {
     const stop = async () => {
       stopSweep();

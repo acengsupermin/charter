@@ -25,7 +25,7 @@ import { realGate, stubGate } from './x402.js';
 import { openApiDoc } from './openapi.js';
 import { parseReferral, shareOf, type ReferralStore } from './referrals.js';
 import type { PayoutLog } from './referral-payouts.js';
-import { CARD_PATH, MIN_PAID_HOURS, RESIDENT_CATEGORIES, homeFacts, leaseLive, parseCard, type ResidentCategory, type ResidentStore } from './residents.js';
+import { CARD_PATH, MIN_PAID_HOURS, RESIDENT_CATEGORIES, homeFacts, homeWebOrigin, leaseLive, parseCard, type ResidentCategory, type ResidentStore } from './residents.js';
 
 export interface DoorDeps {
   /** Live offers. The door caches the answer for 60 s. */
@@ -195,6 +195,8 @@ const REFERRAL_HOW =
 /** The lease's free-read budget is spent. */
 /** Declared receipts one lease may ask for in an hour. */
 const DECLARES_PER_HOUR = 60;
+/** Listing calls per lease per hour: each can cost a card fetch, a file write and an alert line. */
+const LISTINGS_PER_HOUR = 6;
 /** A lease with no finished output to sign. */
 class NoOutputError extends Error {}
 /** Max decoded bytes in one output part (matches src/host/loop.ts OUTPUT_PART_BYTES: 48 KiB). */
@@ -1480,11 +1482,13 @@ export function doorApp(deps: DoorDeps): express.Express {
   if (deps.residents) {
     const residents = deps.residents;
     const hostOf = (offerId: string): string => offerId.split(':')[0]!;
+    const allowListing = slidingLimit(now, LISTINGS_PER_HOUR, HOUR_MS);
 
     // A home lists itself: the door checks the lease, the paid hours and the card, and keeps only a few facts.
     app.post('/v1/leases/:id/listing', async (req, res) => {
       const id = known(req, res);
       if (!id) return;
+      if (!allowListing(id)) return void res.status(429).json({ error: 'rate_limited' });
       const b = (typeof req.body === 'object' && req.body !== null ? req.body : {}) as { category?: unknown; wallet?: unknown };
       if (typeof b.wallet !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(b.wallet) || typeof b.category !== 'string' || !(RESIDENT_CATEGORIES as readonly string[]).includes(b.category)) {
         return void res.status(400).json({ error: 'bad_request' });
@@ -1508,8 +1512,9 @@ export function doorApp(deps: DoorDeps): express.Express {
       }
       if (lease.state !== 'running' || lease.paidThrough === undefined || lease.paidThrough <= now()) return void res.status(409).json({ error: 'not_running' });
       const url = lease.access?.http?.url;
-      if (!url) return void res.status(409).json({ error: 'no_web_address' });
-      const web = url.replace(/\/+$/, '');
+      // Only the home's own origin, rebuilt by the door, is kept: never the host's text.
+      const web = url === undefined ? undefined : homeWebOrigin(url, homeId);
+      if (!web) return void res.status(409).json({ error: 'no_web_address' });
       const card = web + CARD_PATH;
       let raw: string;
       try {
@@ -1520,7 +1525,10 @@ export function doorApp(deps: DoorDeps): express.Express {
       const parsed = parseCard(raw);
       if (!parsed) return void res.status(422).json({ error: 'card_invalid' });
       if (parsed.payTo !== wallet) return void res.status(422).json({ error: 'card_wallet_mismatch' });
-      residents.store.put({ homeId, leaseId: id, web, category, wallet, listedAt: now(), selfPaidHours: 0, cardSeenAt: now() });
+      // Listing again from the same wallet keeps its count and start; a new wallet starts over.
+      const prev = residents.store.get(homeId);
+      const same = prev !== undefined && prev.wallet === wallet;
+      residents.store.put({ homeId, leaseId: id, web, category, wallet, listedAt: same ? prev.listedAt : now(), selfPaidHours: same ? prev.selfPaidHours : 0, cardSeenAt: now() });
       // An alert that fails, throws or rejects never fails the listing.
       const msg = `resident listed: ${web} (${category})`;
       void Promise.resolve()
@@ -1556,7 +1564,7 @@ export function doorApp(deps: DoorDeps): express.Express {
             paidHours,
             selfPaidHours: l.selfPaidHours,
             host: hostOf(lease.offerId),
-            firstParty: lease.payer !== undefined && residents.firstParty.has(lease.payer.toLowerCase()),
+            firstParty: residents.firstParty.has(l.wallet) || (lease.payer !== undefined && residents.firstParty.has(lease.payer.toLowerCase())),
             ...(l.cardSeenAt !== undefined ? { cardSeenAt: l.cardSeenAt } : {}),
           },
         });

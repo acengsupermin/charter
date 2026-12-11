@@ -48,13 +48,19 @@ function day(ms: number): string {
   return Number.isFinite(ms) ? new Date(ms).toISOString().slice(0, 10) : '';
 }
 
+/** YYYY-MM-DD HH:MM UTC. */
+function minute(ms: number): string {
+  return Number.isFinite(ms) ? `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')} UTC` : '';
+}
+
 export function renderResident(row: ResidentRow, card: Card | undefined): string {
   const web = typeof row.web === 'string' && row.web.startsWith('https://') ? `<a href="${esc(row.web)}" rel="nofollow noopener noreferrer">${esc(row.web)}</a>` : esc(row.web);
   const head = card ? esc(card.name) : esc(row.web);
   const about = card && card.about ? `<p>${esc(card.about)}</p>` : '';
   const services = card && card.services.length ? `<ul>${card.services.map((s) => `<li>${esc(s.name)}: ${esc(usdc(s.priceMicro))} USDC</li>`).join('')}</ul>` : '';
+  const seen = typeof row.cardSeenAt === 'number' && Number.isFinite(row.cardSeenAt) ? `<li>card last answered ${esc(minute(row.cardSeenAt))}</li>` : '';
   const first = row.firstParty ? "<p><strong>Run by Charter's operator</strong></p>" : '';
-  return `<section class="resident"><h3>${head}</h3>${first}${about}${services}<h4>What the door observed</h4><ul><li>Web address: ${web}</li><li>Category: ${esc(row.category)}</li><li>Wallet: <code>${esc(row.wallet)}</code></li><li>resident since ${esc(day(row.residentSince))}</li><li>${esc(row.paidHours)} hours of rent paid</li><li>${esc(row.selfPaidHours)} paid from its own wallet since listing</li><li>Host: ${esc(row.host)}</li></ul></section>`;
+  return `<section class="resident"><h3>${head}</h3>${first}${about}${services}<h4>What the door observed</h4><ul><li>Web address: ${web}</li><li>Category: ${esc(row.category)}</li><li>Wallet: <code>${esc(row.wallet)}</code></li><li>resident since ${esc(day(row.residentSince))}</li><li>${esc(row.paidHours)} hours of rent paid</li><li>${esc(row.selfPaidHours)} paid from its own wallet since listing</li><li>Host: ${esc(row.host)}</li>${seen}</ul></section>`;
 }
 
 async function fetchCard(url: string): Promise<Card | undefined> {

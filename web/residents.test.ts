@@ -78,3 +78,9 @@ test('a first-party row says so, and a plain row does not', () => {
   assert.ok(renderResident({ ...ROW, firstParty: true }, undefined).includes("Run by Charter's operator"));
   assert.equal(renderResident(ROW, undefined).includes("Run by Charter's operator"), false);
 });
+
+test('a row with cardSeenAt says when the card last answered, and a row without it does not', () => {
+  const html = renderResident({ ...ROW, cardSeenAt: Date.UTC(2026, 11, 10, 7, 5, 59) }, undefined);
+  assert.ok(html.includes('<li>card last answered 2026-12-10 07:05 UTC</li>'));
+  assert.equal(renderResident(ROW, undefined).includes('card last answered'), false);
+});

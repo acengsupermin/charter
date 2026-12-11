@@ -16,7 +16,8 @@ export const CARD_GRACE_MS = 24 * 3_600_000;
 /** Paid hours a home needs before it can be listed. */
 export const MIN_PAID_HOURS = 24;
 
-const LIVE_MS = 2 * 3_600_000;
+/** Slack on top of two intervals before a lease counts as no longer live. */
+const LIVE_SLACK_MS = 10 * 60_000;
 
 export interface ResidentListing {
   homeId: string;
@@ -165,14 +166,37 @@ export function homeFacts(leases: DoorLease[], homeId: string): { residentSince:
   return { residentSince, paidHours };
 }
 
-/** Not stopped, and ticked within the last two hours. */
+/** Not stopped, and ticked within two of its own intervals plus ten minutes. */
 export function leaseLive(l: DoorLease, now: number): boolean {
-  return !l.stopped && l.lastTickAt !== undefined && now - l.lastTickAt <= LIVE_MS;
+  return !l.stopped && l.lastTickAt !== undefined && now - l.lastTickAt <= 2 * l.offer.intervalSeconds * 1000 + LIVE_SLACK_MS;
 }
 
 /**
- * One pass over every listing. A listing goes when its lease is gone, no longer live, or its home lost its
- * web name. Otherwise its card is fetched: a card that parses with `payTo` equal to the listed wallet counts
+ * The web origin of home `homeId`, as the host runner builds it (`https://h<homeId>.<webDomain>`), or
+ * undefined. Only a bare https origin on that home's own name passes: no user, no port, no path (one
+ * trailing slash is fine), no query, no hash, and nothing that URL parsing would rewrite.
+ */
+export function homeWebOrigin(url: string, homeId: string): string | undefined {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return undefined;
+  }
+  if (u.protocol !== 'https:' || u.username !== '' || u.password !== '' || u.port !== '') return undefined;
+  if (u.pathname !== '/' || u.search !== '' || u.hash !== '') return undefined;
+  const prefix = `h${homeId}.`;
+  if (homeId === '' || !u.hostname.startsWith(prefix) || u.hostname.length <= prefix.length) return undefined;
+  // "https://h<id>.x/text/.." parses to a bare origin too: the input itself must be the origin.
+  if (url !== u.origin && url !== u.origin + '/') return undefined;
+  return u.origin;
+}
+
+/**
+ * One pass over every listing. A listing goes when its lease is gone, no longer live, its home lost its
+ * web name, or its stored web address is not the home's own origin. With `skipLiveness` (the first pass
+ * after a start, when a door that was down saw no ticks) the time since the last tick is not checked; a
+ * stopped lease still goes. Otherwise its card is fetched: a card that parses with `payTo` equal to the listed wallet counts
  * as seen; anything else starts (or continues) a run of failures, and the listing goes once that run is
  * CARD_GRACE_MS old. A first-ever failed check never removes: the 24 hours start at that failure. One
  * listing's error never stops the pass.
@@ -184,12 +208,13 @@ export async function checkResidents(d: {
   fetchCard: (url: string) => Promise<string>;
   now: () => number;
   log?: (m: string) => void;
+  skipLiveness?: boolean;
 }): Promise<void> {
   for (const l of d.store.all()) {
     try {
       const now = d.now();
       const lease = d.lease(l.leaseId);
-      if (!lease || !leaseLive(lease, now) || d.webOff(l.homeId)) {
+      if (!lease || lease.stopped || (!d.skipLiveness && !leaseLive(lease, now)) || d.webOff(l.homeId) || homeWebOrigin(l.web, l.homeId) !== l.web) {
         d.store.remove(l.homeId);
         d.log?.(`resident ${l.homeId} unlisted: its lease or web name ended`);
         continue;
@@ -217,8 +242,9 @@ export async function checkResidents(d: {
 }
 
 /**
- * Reads a resident's card for the door: https only, exactly CARD_PATH, no query or hash, through safeFetch
- * (no redirect, no private address, CARD_MAX_BYTES), and a 2xx answer.
+ * Reads a resident's card for the door: https only, exactly CARD_PATH, no query or hash, a url that URL
+ * parsing leaves as it is, through safeFetch (no redirect, no private address, CARD_MAX_BYTES), and a 2xx
+ * answer.
  */
 export function doorFetchCard(): (url: string) => Promise<string> {
   return async (url) => {
@@ -229,8 +255,18 @@ export function doorFetchCard(): (url: string) => Promise<string> {
       throw new Error('card url is not a url');
     }
     if (u.protocol !== 'https:' || u.pathname !== CARD_PATH || u.search !== '' || u.hash !== '') throw new Error('card url refused');
+    if (url.includes('/..') || url.includes('/./') || url.includes('\\') || url.endsWith('?') || url.endsWith('#') || u.href !== url) {
+      throw new Error('card url refused');
+    }
     const res = await safeFetch(url, { maxBytes: CARD_MAX_BYTES });
-    if (res.status < 200 || res.status > 299) throw new Error(`card answered ${res.status}`);
+    if (res.status < 200 || res.status > 299) {
+      try {
+        await res.body?.cancel();
+      } catch {
+        // The body is dropped either way.
+      }
+      throw new Error(`card answered ${res.status}`);
+    }
     return await res.text();
   };
 }

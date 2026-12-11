@@ -462,7 +462,7 @@ export function openApiDoc(prices: Micro[], max: Micro, usd: (m: Micro) => strin
             '404': error('not_found'),
             '409': error('not_a_home, no_web_address, too_new (with paidHours and needed), wallet_not_payer (with a hint) or not_running.'),
             '422': error('card_unreachable, card_invalid or card_wallet_mismatch.'),
-            '429': error('rate_limited'),
+            '429': error('rate_limited: more than 6 listing calls for this lease in an hour.'),
             '502': error('the host did not answer'),
             '503': error('capacity'),
           },
