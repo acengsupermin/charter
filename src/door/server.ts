@@ -25,6 +25,7 @@ import { realGate, stubGate } from './x402.js';
 import { openApiDoc } from './openapi.js';
 import { parseReferral, shareOf, type ReferralStore } from './referrals.js';
 import type { PayoutLog } from './referral-payouts.js';
+import { CARD_PATH, MIN_PAID_HOURS, RESIDENT_CATEGORIES, homeFacts, leaseLive, parseCard, type ResidentCategory, type ResidentStore } from './residents.js';
 
 export interface DoorDeps {
   /** Live offers. The door caches the answer for 60 s. */
@@ -75,6 +76,11 @@ export interface DoorDeps {
    * Asked at open; such a home is opened with the job arg WEB=0 on a host that gives homes a web address.
    */
   webOff?: (homeId: string) => boolean;
+  /**
+   * The resident directory. Left out: the listing routes and GET /v1/residents are not mounted.
+   * `fetchCard` rejects when the card cannot be read. `firstParty` holds lower case payer addresses.
+   */
+  residents?: { store: ResidentStore; fetchCard: (url: string) => Promise<string>; firstParty: ReadonlySet<string>; alert?: (m: string) => void };
   /** The grant fund's pitch log. Left out: the /v1/grants routes are not mounted. */
   grants?: GrantStore;
   /** False answers a pitch `503 fund_closed`. Default: open. */
@@ -987,6 +993,11 @@ export function doorApp(deps: DoorDeps): express.Express {
         }
         ledger.renterTick(paid.leaseId, payer);
         try {
+          deps.residents?.store.countTick(paid.leaseId, payer);
+        } catch (e) {
+          console.error('resident tick count failed', e);
+        }
+        try {
           accrueReferral(paid.leaseId, payer, first);
         } catch (e) {
           referralFailed(e);
@@ -1463,6 +1474,95 @@ export function doorApp(deps: DoorDeps): express.Express {
       } catch (e) {
         failRead(res, e);
       }
+    });
+  }
+
+  if (deps.residents) {
+    const residents = deps.residents;
+    const hostOf = (offerId: string): string => offerId.split(':')[0]!;
+
+    // A home lists itself: the door checks the lease, the paid hours and the card, and keeps only a few facts.
+    app.post('/v1/leases/:id/listing', async (req, res) => {
+      const id = known(req, res);
+      if (!id) return;
+      const b = (typeof req.body === 'object' && req.body !== null ? req.body : {}) as { category?: unknown; wallet?: unknown };
+      if (typeof b.wallet !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(b.wallet) || typeof b.category !== 'string' || !(RESIDENT_CATEGORIES as readonly string[]).includes(b.category)) {
+        return void res.status(400).json({ error: 'bad_request' });
+      }
+      const wallet = b.wallet.toLowerCase();
+      const category = b.category as ResidentCategory;
+      const rec = ledger.get(id)!;
+      const homeId = rec.homeId;
+      if (!homeId) return void res.status(409).json({ error: 'not_a_home' });
+      if (deps.webOff?.(homeId)) return void res.status(409).json({ error: 'no_web_address' });
+      const paidHours = homeFacts(ledger.all(), homeId).paidHours;
+      if (paidHours < MIN_PAID_HOURS) return void res.status(409).json({ error: 'too_new', paidHours, needed: MIN_PAID_HOURS });
+      if (rec.payer === undefined || rec.payer.toLowerCase() !== wallet) {
+        return void res.status(409).json({ error: 'wallet_not_payer', hint: 'pay one hour from this wallet first: charter-x402 renew --once' });
+      }
+      let lease: Lease;
+      try {
+        lease = await leaseStatus(id);
+      } catch (e) {
+        return void failRead(res, e);
+      }
+      if (lease.state !== 'running' || lease.paidThrough === undefined || lease.paidThrough <= now()) return void res.status(409).json({ error: 'not_running' });
+      const url = lease.access?.http?.url;
+      if (!url) return void res.status(409).json({ error: 'no_web_address' });
+      const web = url.replace(/\/+$/, '');
+      const card = web + CARD_PATH;
+      let raw: string;
+      try {
+        raw = await residents.fetchCard(card);
+      } catch {
+        return void res.status(422).json({ error: 'card_unreachable' });
+      }
+      const parsed = parseCard(raw);
+      if (!parsed) return void res.status(422).json({ error: 'card_invalid' });
+      if (parsed.payTo !== wallet) return void res.status(422).json({ error: 'card_wallet_mismatch' });
+      residents.store.put({ homeId, leaseId: id, web, category, wallet, listedAt: now(), selfPaidHours: 0, cardSeenAt: now() });
+      try {
+        residents.alert?.(`resident listed: ${web} (${category})`);
+      } catch {
+        // An alert that fails never fails the listing.
+      }
+      res.status(201).json({ listed: true, web, card });
+    });
+
+    app.delete('/v1/leases/:id/listing', (req, res) => {
+      const id = known(req, res);
+      if (!id) return;
+      const homeId = ledger.get(id)?.homeId;
+      if (homeId) residents.store.remove(homeId);
+      res.json({ listed: false });
+    });
+
+    app.get('/v1/residents', (req, res) => {
+      if (!allowGet(req.ip ?? 'unknown')) return void res.status(429).json({ error: 'rate_limited' });
+      const all = ledger.all();
+      const rows: { residentSince: number; row: Record<string, unknown> }[] = [];
+      for (const l of residents.store.all()) {
+        const lease = ledger.get(l.leaseId);
+        if (!lease || !leaseLive(lease, now()) || deps.webOff?.(l.homeId)) continue;
+        const { residentSince, paidHours } = homeFacts(all, l.homeId);
+        rows.push({
+          residentSince,
+          row: {
+            web: l.web,
+            card: l.web + CARD_PATH,
+            category: l.category,
+            wallet: l.wallet,
+            residentSince,
+            paidHours,
+            selfPaidHours: l.selfPaidHours,
+            host: hostOf(lease.offerId),
+            firstParty: lease.payer !== undefined && residents.firstParty.has(lease.payer.toLowerCase()),
+            ...(l.cardSeenAt !== undefined ? { cardSeenAt: l.cardSeenAt } : {}),
+          },
+        });
+      }
+      rows.sort((a, b) => a.residentSince - b.residentSince);
+      res.json(rows.map((r) => r.row));
     });
   }
 
