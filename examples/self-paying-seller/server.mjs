@@ -50,6 +50,26 @@ export function protectedRoutes(payTo, price = DEFAULT_PRICE) {
   };
 }
 
+export const CARD_PATH = "/.well-known/charter-card.json";
+
+/**
+ * The resident card the Charter door reads to list this home: what it is, what it sells, where
+ * the money goes. The door checks its limits (name 40 characters, about 280, 1 to 8 services).
+ */
+export function sellerCard({
+  payTo,
+  price = DEFAULT_PRICE,
+  name = "self-paying-seller",
+  about = `A paid greeting API that runs in a Charter home and pays its own rent. One call to GET /v1/hello costs ${price} in USDC on Base.`,
+} = {}) {
+  return {
+    name,
+    about,
+    services: [{ name: "hello", method: "GET", path: "/v1/hello", priceMicro: Math.round(dollars(price) * 1e6) }],
+    payTo,
+  };
+}
+
 /** What x402's resource server needs to know about one incoming request. */
 export class NodeRequestAdapter {
   constructor(req) {
@@ -152,6 +172,7 @@ export async function createSeller({
     }
     if (result.type === "no-payment-required") {
       if (req.method === "GET" && adapter.getPath() === "/v1/status") return send(res, { status: 200, body: await status() });
+      if (req.method === "GET" && adapter.getPath() === CARD_PATH) return send(res, { status: 200, headers: { "access-control-allow-origin": "*" }, body: sellerCard({ payTo, price }) });
       return send(res, { status: 404, body: { error: "not found" } });
     }
     if (result.type === "payment-error") return send(res, result.response);

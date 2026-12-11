@@ -35,6 +35,7 @@ import { hostsCommand } from './hosts-command.js';
 import { REFERRALS_FILE, ReferralStore } from './referrals.js';
 import { applyReferralOps, baseReferralSend, guardedPayouts, holdOpenIntents, PAYOUTS_FILE, PayoutLog, payoutOnce, REFERRAL_OPS_FILE, waitWhile } from './referral-payouts.js';
 import { referralsCommand } from './referrals-command.js';
+import { checkResidents, doorFetchCard, residentsCommand, RESIDENTS_FILE, ResidentStore } from './residents.js';
 
 const REQUEST_LOG_FILE = 'requests.jsonl';
 /** The body a host may answer the door with: an output part (48 KiB as base64) and its JSON wrapper fit. */
@@ -132,6 +133,14 @@ async function main(): Promise<void> {
 
   const grants = new GrantStore(join(dataDir, 'grants.jsonl'), Date.now);
   const webBlocks = new WebBlocks(join(dataDir, WEB_BLOCKS_FILE));
+  const residentStore = new ResidentStore(join(dataDir, RESIDENTS_FILE));
+  const firstParty = new Set(
+    (env.CHARTER_FIRST_PARTY_PAYERS ?? '').split(',').map((a) => a.trim().toLowerCase()).filter((a) => a !== ''),
+  );
+  for (const a of firstParty) {
+    if (!/^0x[0-9a-f]{40}$/.test(a)) throw new Error(`CHARTER_FIRST_PARTY_PAYERS must be comma separated 0x addresses (40 hex characters): ${JSON.stringify(a)}`);
+  }
+  const fetchCard = doorFetchCard();
   grants.dropOldPitches();
   setInterval(() => grants.dropOldPitches(), 3_600_000).unref();
   // Intake is open only while the fund says so and its last report is under 10 minutes old; a fund that
@@ -244,6 +253,7 @@ async function main(): Promise<void> {
     dataDir,
     grants,
     webOff: (homeId) => webBlocks.blocked(homeId) || grants.homeIdOnGrant(homeId),
+    residents: { store: residentStore, fetchCard, firstParty, alert: (m) => console.error(`charter-door ${m}`) },
     fundOpen,
     ...(fundToken ? { fundToken } : {}),
     ...(fundAddressRaw ? { fundAddress: fundAddressRaw.toLowerCase() } : {}),
@@ -341,6 +351,21 @@ async function main(): Promise<void> {
     60_000,
   );
   webTimer.unref();
+  // Hourly, and once a minute after start so a restarted door does not wait: each listing's card is read, and a
+  // listing whose lease ended or whose card failed for 24 hours comes down. The pass after start skips liveness:
+  // a door that was down saw no ticks.
+  const residentsPass = (skipLiveness = false): void =>
+    void checkResidents({
+      skipLiveness,
+      store: residentStore,
+      lease: (id) => ledger.get(id),
+      webOff: (homeId) => webBlocks.blocked(homeId) || grants.homeIdOnGrant(homeId),
+      fetchCard,
+      now: Date.now,
+      log: (m) => console.log(`charter-door: ${m}`),
+    }).catch((e: unknown) => console.error(`charter-door residents check: ${e instanceof Error ? e.message : String(e)}`));
+  setInterval(() => residentsPass(), 3_600_000).unref();
+  setTimeout(() => residentsPass(true), 60_000).unref();
   await new Promise<void>((resolve) => {
     const stop = async () => {
       stopSweep();
@@ -368,6 +393,10 @@ if (process.argv[2] === 'unblock') {
 
 if (process.argv[2] === 'web') {
   process.exit(webCommand(process.argv.slice(3), process.env, Date.now, (m) => console.log(m)));
+}
+
+if (process.argv[2] === 'residents') {
+  process.exit(residentsCommand(process.argv.slice(3), process.env, (m) => console.log(m)));
 }
 
 if (process.argv[2] === 'hosts') {

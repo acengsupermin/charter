@@ -338,3 +338,7 @@ export const OFFER_LIFETIME_MS = 45 * 60_000;
 export function offerFreshness(expiresAt: number, now: number): { publishedMs: number; expiresInMs: number } {
   return { publishedMs: Math.max(0, now - (expiresAt - OFFER_LIFETIME_MS)), expiresInMs: Math.max(0, expiresAt - now) };
 }
+
+export function esc(v: unknown): string {
+  return String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] as string);
+}

@@ -129,7 +129,7 @@ import { mkdtempSync, mkdirSync as mkdir, readFileSync as readFile, statSync, wr
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { declareReceipt, fileToPin, main, onlyPinataExact, pinFile, pinPrice, PINATA_402 } from './x402-rent.mjs';
+import { declareReceipt, fileToPin, listHome, main, RESIDENT_CATEGORIES, unlistHome, onlyPinataExact, pinFile, pinPrice, PINATA_402 } from './x402-rent.mjs';
 
 const PINATA_PAYEE = '0xc900f41481B4F7C612AF9Ce3B1d16A7A1B6bd96E';
 const CID = 'bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy';
@@ -288,4 +288,125 @@ test('main refuses an unknown or valueless flag instead of silently using a defa
   await assert.rejects(main(['renew', '--lease', LEASE, '--lease', 'b'.repeat(32)], closed), /--lease given more than once/);
   await assert.rejects(main(['renew', '--lease', LEASE, '--max-intervals', '5', '--max-intervals', '720'], closed), /--max-intervals given more than once/);
   await assert.rejects(main(['renew', '--once', '--once'], closed), /--once given more than once/);
+});
+
+const WALLET = '0x' + 'ab'.repeat(20);
+const stubFetch = (status, json, calls = []) => async (url, init) => {
+  calls.push({ url, init });
+  return { status, ok: status < 400, text: async () => (json === undefined ? '' : JSON.stringify(json)) };
+};
+
+test('RESIDENT_CATEGORIES is the six words', () => {
+  assert.deepEqual(RESIDENT_CATEGORIES, ['inference', 'data', 'search', 'compute', 'agent', 'other']);
+});
+
+test('listHome posts category and wallet to the lease listing route', async () => {
+  const calls = [];
+  const r = await listHome({ door: 'https://door.example', leaseId: LEASE, category: 'data', wallet: WALLET }, { fetch: stubFetch(201, { listed: true, web: 'https://w', card: 'https://w/c' }, calls) });
+  assert.equal(r.status, 201);
+  assert.equal(r.body.listed, true);
+  assert.equal(calls[0].url, `https://door.example/v1/leases/${LEASE}/listing`);
+  assert.equal(calls[0].init.method, 'POST');
+  assert.deepEqual(JSON.parse(calls[0].init.body), { category: 'data', wallet: WALLET });
+});
+
+test('listHome returns a refusal with its status and body', async () => {
+  const r = await listHome({ door: 'https://d', leaseId: LEASE, category: 'data', wallet: WALLET }, { fetch: stubFetch(409, { error: 'wallet_not_payer', hint: 'pay first' }) });
+  assert.equal(r.status, 409);
+  assert.equal(r.body.hint, 'pay first');
+});
+
+test('unlistHome sends DELETE to the listing route', async () => {
+  const calls = [];
+  const r = await unlistHome({ door: 'https://d', leaseId: LEASE }, { fetch: stubFetch(200, { listed: false }, calls) });
+  assert.equal(r.status, 200);
+  assert.equal(calls[0].init.method, 'DELETE');
+  assert.equal(calls[0].url, `https://d/v1/leases/${LEASE}/listing`);
+});
+
+test('unlistHome tolerates an unparseable body', async () => {
+  const r = await unlistHome({ door: 'https://d', leaseId: LEASE }, { fetch: stubFetch(502, undefined) });
+  assert.equal(r.status, 502);
+  assert.equal(r.body, undefined);
+});
+
+test('main list refuses an unknown or missing category with 2, before any account or request', async () => {
+  const errs = [];
+  const orig = console.error;
+  console.error = (l) => errs.push(l);
+  try {
+    assert.equal(await main(['list', '--category', 'bogus', '--lease', LEASE], {}), 2);
+    assert.equal(await main(['list', '--lease', LEASE], {}), 2);
+  } finally {
+    console.error = orig;
+  }
+  assert.equal(errs.length, 2);
+  assert.equal(errs[0], 'category must be one of: inference, data, search, compute, agent, other');
+});
+
+/** Runs main with a stubbed global fetch, a throwaway key file, and captured console output. */
+async function runMain(argv, status, json) {
+  const { mkdtempSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { privateKeyToAccount } = await import('viem/accounts');
+  const key = '0x' + '11'.repeat(32);
+  const dir = mkdtempSync(join(tmpdir(), 'x402-list-'));
+  const keyFile = join(dir, 'x.key');
+  writeFileSync(keyFile, key + '\n');
+  const calls = [];
+  const out = [];
+  const err = [];
+  const saved = { fetch: globalThis.fetch, log: console.log, error: console.error };
+  globalThis.fetch = stubFetch(status, json, calls);
+  console.log = (l) => out.push(l);
+  console.error = (l) => err.push(l);
+  let code;
+  try {
+    code = await main(argv, { CHARTER_X402_KEY_FILE: keyFile, CHARTER_DOOR_URL: 'https://door.example' });
+  } finally {
+    globalThis.fetch = saved.fetch;
+    console.log = saved.log;
+    console.error = saved.error;
+  }
+  return { code, out, err, calls, address: privateKeyToAccount(key).address };
+}
+
+test('main list: 201 prints the listing and exits 0, sending the home wallet', async () => {
+  const r = await runMain(['list', '--category', 'data', '--lease', LEASE], 201, { listed: true, web: 'https://w.example', card: 'https://w.example/.well-known/charter-card.json' });
+  assert.equal(r.code, 0);
+  assert.deepEqual(r.out, ['listed: https://w.example (card at https://w.example/.well-known/charter-card.json)']);
+  assert.equal(r.calls[0].url, `https://door.example/v1/leases/${LEASE}/listing`);
+  assert.deepEqual(JSON.parse(r.calls[0].init.body), { category: 'data', wallet: r.address });
+});
+
+test('main list: 201 with an unparseable body prints listed alone', async () => {
+  const r = await runMain(['list', '--category', 'data', '--lease', LEASE], 201, undefined);
+  assert.equal(r.code, 0);
+  assert.deepEqual(r.out, ['listed']);
+});
+
+test('main list: wallet_not_payer prints the refusal and its hint, exits 1', async () => {
+  const r = await runMain(['list', '--category', 'data', '--lease', LEASE], 409, { error: 'wallet_not_payer', hint: 'pay one hour from this wallet first: charter-x402 renew --once' });
+  assert.equal(r.code, 1);
+  assert.deepEqual(r.err, ['listing refused 409: wallet_not_payer', 'hint: pay one hour from this wallet first: charter-x402 renew --once']);
+});
+
+test('main list: too_new prints the paid hours, exits 1', async () => {
+  const r = await runMain(['list', '--category', 'data', '--lease', LEASE], 409, { error: 'too_new', paidHours: 3, needed: 24 });
+  assert.equal(r.code, 1);
+  assert.deepEqual(r.err, ['listing refused 409: too_new', 'paid hours 3 of 24']);
+});
+
+test('main unlist: 200 prints unlisted and exits 0 with a DELETE', async () => {
+  const r = await runMain(['unlist', '--lease', LEASE], 200, { listed: false });
+  assert.equal(r.code, 0);
+  assert.deepEqual(r.out, ['unlisted']);
+  assert.equal(r.calls[0].init.method, 'DELETE');
+});
+
+test('main unlist: a refusal prints it and exits 1', async () => {
+  const r = await runMain(['unlist', '--lease', LEASE], 404, { error: 'not_listed' });
+  assert.equal(r.code, 1);
+  assert.deepEqual(r.err, ['unlist refused 404: not_listed']);
 });

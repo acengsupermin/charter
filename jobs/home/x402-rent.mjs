@@ -150,6 +150,32 @@ export async function declareReceipt({ door, leaseId, sha256, bytes, cid }, deps
   return { signed, file };
 }
 
+export const RESIDENT_CATEGORIES = ['inference', 'data', 'search', 'compute', 'agent', 'other'];
+
+async function bodyOrUndefined(res) {
+  try {
+    return JSON.parse(await res.text());
+  } catch {
+    return undefined;
+  }
+}
+
+/** Asks the door to list the home in its resident directory. deps: `fetch`. Returns `{ status, body }`. */
+export async function listHome({ door, leaseId, category, wallet }, deps) {
+  const res = await deps.fetch(`${door}/v1/leases/${leaseId}/listing`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ category, wallet }),
+  });
+  return { status: res.status, body: await bodyOrUndefined(res) };
+}
+
+/** Asks the door to take the home out of its resident directory. deps: `fetch`. Returns `{ status, body }`. */
+export async function unlistHome({ door, leaseId }, deps) {
+  const res = await deps.fetch(`${door}/v1/leases/${leaseId}/listing`, { method: 'DELETE' });
+  return { status: res.status, body: await bodyOrUndefined(res) };
+}
+
 async function body(res) {
   const text = await res.text();
   try {
@@ -284,6 +310,8 @@ const COMMAND_FLAGS = {
   address: { value: [], bool: [] },
   receipt: { value: ['lease', 'cid', 'door'], bool: [] },
   pin: { value: ['lease', 'door'], bool: ['no-receipt'] },
+  list: { value: ['category', 'lease', 'door'], bool: [] },
+  unlist: { value: ['lease', 'door'], bool: [] },
 };
 
 function flags(argv, spec) {
@@ -325,6 +353,32 @@ export async function main(argv, env) {
     const a = await account(env, true);
     console.log(a.address);
     return 0;
+  }
+  if (cmd === 'list') {
+    if (!RESIDENT_CATEGORIES.includes(f.category)) {
+      console.error(`category must be one of: ${RESIDENT_CATEGORIES.join(', ')}`);
+      return 2;
+    }
+    const leaseId = leaseOf();
+    const wallet = (await account(env, true)).address;
+    const r = await listHome({ door, leaseId, category: f.category, wallet }, { fetch });
+    if (r.status === 201) {
+      console.log(r.body?.web && r.body?.card ? `listed: ${r.body.web} (card at ${r.body.card})` : 'listed');
+      return 0;
+    }
+    console.error(`listing refused ${r.status}: ${r.body?.error}`);
+    if (r.body?.hint) console.error(`hint: ${r.body.hint}`);
+    if (r.body?.error === 'too_new') console.error(`paid hours ${r.body.paidHours} of ${r.body.needed}`);
+    return 1;
+  }
+  if (cmd === 'unlist') {
+    const r = await unlistHome({ door, leaseId: leaseOf() }, { fetch });
+    if (r.status === 200) {
+      console.log('unlisted');
+      return 0;
+    }
+    console.error(`unlist refused ${r.status}: ${r.body?.error}`);
+    return 1;
   }
   if (cmd === 'status') {
     const st = await get(`/v1/leases/${leaseOf()}`);
@@ -382,7 +436,7 @@ export async function main(argv, env) {
     return 0;
   }
   if (cmd !== 'open' && cmd !== 'renew') {
-    console.error('usage: charter-x402 open --keys <file> [--image charter-home] | renew [--lease <id>] [--max-intervals <n>] [--once] | status [--lease <id>] | address | receipt <file> [--lease <id>] [--cid <cid>] | pin <file> [--lease <id>] [--no-receipt]');
+    console.error('usage: charter-x402 open --keys <file> [--image charter-home] | renew [--lease <id>] [--max-intervals <n>] [--once] | status [--lease <id>] | address | receipt <file> [--lease <id>] [--cid <cid>] | pin <file> [--lease <id>] [--no-receipt] | list --category <word> [--lease <id>] | unlist [--lease <id>]');
     return 2;
   }
 

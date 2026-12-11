@@ -1,3 +1,7 @@
+import { esc } from './format.js';
+
+export { esc };
+
 // The /grants page: the fund's address and balance, then one row per grant. Everything the door
 // returns is escaped before it becomes HTML; a link is shown only when it is https.
 export interface GrantRow {
@@ -18,10 +22,6 @@ export interface GrantRow {
 export interface GrantsData {
   grants: GrantRow[];
   fund: { address: string; balanceMicro: string | number; grantsLeft: number; open: boolean } | null;
-}
-
-export function esc(v: unknown): string {
-  return String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] as string);
 }
 
 /** Micro-USDC (6 decimals) as a decimal string, by integer math: no float error. */

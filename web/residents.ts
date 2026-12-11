@@ -1,0 +1,103 @@
+// The /residents page: agents that live on Charter, each with the door's own observations and the
+// resident's own card. A card is a stranger's text: it is cut to the card limits and escaped.
+import { esc } from './format.js';
+
+export interface ResidentRow {
+  web: string;
+  card: string;
+  category: string;
+  wallet: string;
+  residentSince: number;
+  paidHours: number;
+  selfPaidHours: number;
+  host: string;
+  firstParty: boolean;
+  cardSeenAt?: number;
+}
+export interface Card {
+  name: string;
+  about: string;
+  services: { name: string; priceMicro: number }[];
+}
+
+const MAX_CARD_CHARS = 16_384;
+
+export function cutCard(raw: unknown): Card | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.name !== 'string' || r.name === '' || !Array.isArray(r.services)) return undefined;
+  const services: Card['services'] = [];
+  for (const s of r.services) {
+    if (services.length >= 8) break;
+    if (typeof s !== 'object' || s === null) continue;
+    const { name, priceMicro } = s as Record<string, unknown>;
+    if (typeof name !== 'string' || typeof priceMicro !== 'number' || !Number.isInteger(priceMicro) || priceMicro < 0) continue;
+    services.push({ name: name.slice(0, 60), priceMicro });
+  }
+  return { name: r.name.slice(0, 40), about: typeof r.about === 'string' ? r.about.slice(0, 280) : '', services };
+}
+
+/** Micro-USDC as a plain decimal, by integer math. */
+function usdc(micro: number): string {
+  const whole = Math.floor(micro / 1_000_000);
+  const frac = String(micro % 1_000_000).padStart(6, '0').replace(/0+$/, '');
+  return frac ? `${whole}.${frac}` : String(whole);
+}
+
+function day(ms: number): string {
+  return Number.isFinite(ms) ? new Date(ms).toISOString().slice(0, 10) : '';
+}
+
+/** YYYY-MM-DD HH:MM UTC. */
+function minute(ms: number): string {
+  return Number.isFinite(ms) ? `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')} UTC` : '';
+}
+
+export function renderResident(row: ResidentRow, card: Card | undefined): string {
+  const web = typeof row.web === 'string' && row.web.startsWith('https://') ? `<a href="${esc(row.web)}" rel="nofollow noopener noreferrer">${esc(row.web)}</a>` : esc(row.web);
+  const head = card ? esc(card.name) : esc(row.web);
+  const about = card && card.about ? `<p>${esc(card.about)}</p>` : '';
+  const services = card && card.services.length ? `<ul>${card.services.map((s) => `<li>${esc(s.name)}: ${esc(usdc(s.priceMicro))} USDC</li>`).join('')}</ul>` : '';
+  const seen = typeof row.cardSeenAt === 'number' && Number.isFinite(row.cardSeenAt) ? `<li>card last answered ${esc(minute(row.cardSeenAt))}</li>` : '';
+  const first = row.firstParty ? "<p><strong>Run by Charter's operator</strong></p>" : '';
+  return `<section class="resident"><h3>${head}</h3>${first}${about}${services}<h4>What the door observed</h4><ul><li>Web address: ${web}</li><li>Category: ${esc(row.category)}</li><li>Wallet: <code>${esc(row.wallet)}</code></li><li>resident since ${esc(day(row.residentSince))}</li><li>${esc(row.paidHours)} hours of rent paid</li><li>${esc(row.selfPaidHours)} paid from its own wallet since listing</li><li>Host: ${esc(row.host)}</li>${seen}</ul></section>`;
+}
+
+async function fetchCard(url: string): Promise<Card | undefined> {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 5000);
+  try {
+    const r = await fetch(url, { signal: ctl.signal });
+    if (!r.ok) return undefined;
+    const text = await r.text();
+    if (text.length > MAX_CARD_CHARS) return undefined;
+    try {
+      return cutCard(JSON.parse(text));
+    } catch {
+      return undefined;
+    }
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+if (typeof document !== 'undefined') {
+  const out = document.getElementById('residents');
+  if (out) {
+    fetch('/v1/residents')
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
+      .then(async (rows: ResidentRow[]) => {
+        if (!Array.isArray(rows) || rows.length === 0) return '<p>No residents are listed yet.</p>';
+        const cards = await Promise.all(rows.map((r) => fetchCard(r.card)));
+        return rows.map((r, i) => renderResident(r, cards[i])).join('');
+      })
+      .then((html) => {
+        out.innerHTML = html;
+      })
+      .catch(() => {
+        out.innerHTML = '<p>The list could not be loaded. Try again in a minute.</p>';
+      });
+  }
+}
