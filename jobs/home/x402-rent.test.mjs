@@ -129,7 +129,7 @@ import { mkdtempSync, mkdirSync as mkdir, readFileSync as readFile, statSync, wr
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { declareReceipt, fileToPin, main, onlyPinataExact, pinFile, pinPrice, PINATA_402 } from './x402-rent.mjs';
+import { declareReceipt, fileToPin, listHome, main, RESIDENT_CATEGORIES, unlistHome, onlyPinataExact, pinFile, pinPrice, PINATA_402 } from './x402-rent.mjs';
 
 const PINATA_PAYEE = '0xc900f41481B4F7C612AF9Ce3B1d16A7A1B6bd96E';
 const CID = 'bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy';
@@ -288,4 +288,58 @@ test('main refuses an unknown or valueless flag instead of silently using a defa
   await assert.rejects(main(['renew', '--lease', LEASE, '--lease', 'b'.repeat(32)], closed), /--lease given more than once/);
   await assert.rejects(main(['renew', '--lease', LEASE, '--max-intervals', '5', '--max-intervals', '720'], closed), /--max-intervals given more than once/);
   await assert.rejects(main(['renew', '--once', '--once'], closed), /--once given more than once/);
+});
+
+const WALLET = '0x' + 'ab'.repeat(20);
+const stubFetch = (status, json, calls = []) => async (url, init) => {
+  calls.push({ url, init });
+  return { status, ok: status < 400, text: async () => (json === undefined ? '' : JSON.stringify(json)) };
+};
+
+test('RESIDENT_CATEGORIES is the six words', () => {
+  assert.deepEqual(RESIDENT_CATEGORIES, ['inference', 'data', 'search', 'compute', 'agent', 'other']);
+});
+
+test('listHome posts category and wallet to the lease listing route', async () => {
+  const calls = [];
+  const r = await listHome({ door: 'https://door.example', leaseId: LEASE, category: 'data', wallet: WALLET }, { fetch: stubFetch(201, { listed: true, web: 'https://w', card: 'https://w/c' }, calls) });
+  assert.equal(r.status, 201);
+  assert.equal(r.body.listed, true);
+  assert.equal(calls[0].url, `https://door.example/v1/leases/${LEASE}/listing`);
+  assert.equal(calls[0].init.method, 'POST');
+  assert.deepEqual(JSON.parse(calls[0].init.body), { category: 'data', wallet: WALLET });
+});
+
+test('listHome returns a refusal with its status and body', async () => {
+  const r = await listHome({ door: 'https://d', leaseId: LEASE, category: 'data', wallet: WALLET }, { fetch: stubFetch(409, { error: 'wallet_not_payer', hint: 'pay first' }) });
+  assert.equal(r.status, 409);
+  assert.equal(r.body.hint, 'pay first');
+});
+
+test('unlistHome sends DELETE to the listing route', async () => {
+  const calls = [];
+  const r = await unlistHome({ door: 'https://d', leaseId: LEASE }, { fetch: stubFetch(200, { listed: false }, calls) });
+  assert.equal(r.status, 200);
+  assert.equal(calls[0].init.method, 'DELETE');
+  assert.equal(calls[0].url, `https://d/v1/leases/${LEASE}/listing`);
+});
+
+test('unlistHome tolerates an unparseable body', async () => {
+  const r = await unlistHome({ door: 'https://d', leaseId: LEASE }, { fetch: stubFetch(502, undefined) });
+  assert.equal(r.status, 502);
+  assert.equal(r.body, undefined);
+});
+
+test('main list refuses an unknown or missing category with 2, before any account or request', async () => {
+  const errs = [];
+  const orig = console.error;
+  console.error = (l) => errs.push(l);
+  try {
+    assert.equal(await main(['list', '--category', 'bogus', '--lease', LEASE], {}), 2);
+    assert.equal(await main(['list', '--lease', LEASE], {}), 2);
+  } finally {
+    console.error = orig;
+  }
+  assert.equal(errs.length, 2);
+  assert.equal(errs[0], 'category must be one of: inference, data, search, compute, agent, other');
 });
