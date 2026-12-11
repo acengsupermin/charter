@@ -11,7 +11,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { privateKeyToAccount } from "viem/accounts";
-import { createSeller, NETWORK, protectedRoutes, sellerAddress, keyFile } from "./server.mjs";
+import { createSeller, NETWORK, protectedRoutes, sellerAddress, keyFile, sellerCard } from "./server.mjs";
 import { accountFromArgs, buy, DEFAULT_MAX_MICRO, maxMicroFromArgs } from "./buyer.mjs";
 import { breakEvenCallsPerHour, parseRent, rentPerHourFromOffer, units, cheapestHttpHomeOffer, breakEvenTable } from "./breakeven.mjs";
 
@@ -139,6 +139,35 @@ test("a facilitator without the network fails at startup", async () => {
   }
 });
 
+/** The door's card limits, copied here because the example cannot import door code. Returns a list of problems. */
+function cardProblems(card) {
+  const bad = [];
+  const str = (v, max) => typeof v === "string" && v.length > 0 && v.length <= max;
+  if (!str(card?.name, 40)) bad.push("name");
+  if (typeof card?.about !== "string" || card.about.length > 280) bad.push("about");
+  if (!Array.isArray(card?.services) || card.services.length < 1 || card.services.length > 8) bad.push("services");
+  for (const s of Array.isArray(card?.services) ? card.services : []) {
+    if (!str(s?.name, 60)) bad.push("service.name");
+    if (!["GET", "POST", "PUT", "PATCH", "DELETE"].includes(s?.method)) bad.push("service.method");
+    if (typeof s?.path !== "string" || !/^\/(?!\/)/.test(s.path) || s.path.length > 200) bad.push("service.path");
+    if (!Number.isInteger(s?.priceMicro) || s.priceMicro < 0) bad.push("service.priceMicro");
+  }
+  if (!/^0x[0-9a-fA-F]{40}$/.test(card?.payTo ?? "")) bad.push("payTo");
+  return bad;
+}
+
+test("sellerCard passes the door's limits and prices the hello service in micro-USDC", () => {
+  const dflt = sellerCard({ payTo: PAY_TO, price: "$0.001" });
+  assert.deepEqual(cardProblems(dflt), []);
+  assert.deepEqual(dflt.services, [{ name: "hello", method: "GET", path: "/v1/hello", priceMicro: 1000 }]);
+  assert.equal(dflt.name, "self-paying-seller");
+  assert.equal(dflt.payTo, PAY_TO);
+  const dear = sellerCard({ payTo: PAY_TO, price: "$0.25" });
+  assert.deepEqual(cardProblems(dear), []);
+  assert.equal(dear.services[0].priceMicro, 250000);
+  assert.ok(cardProblems({ ...dflt, name: "x".repeat(41) }).includes("name"), "the local check does reject");
+});
+
 let fac;
 let seller;
 let ledger;
@@ -264,4 +293,18 @@ test("a repeated --max-micro is refused, not silently resolved first-wins", () =
   assert.throws(() => maxMicroFromArgs(["--max-micro=500000", "--max-micro=10000"]), /--max-micro given more than once/);
   assert.throws(() => maxMicroFromArgs(["--max-micro", "500000", "--max-micro=10000"]), /--max-micro given more than once/);
   assert.throws(() => maxMicroFromArgs(["--max-micro=500000", "--max-micro", "10000"]), /--max-micro given more than once/);
+});
+
+test("the card is served unpaid, with CORS, naming the paid route and payTo", async () => {
+  const verifiesBefore = fac.calls.filter((c) => c.url === "/verify").length;
+  const res = await fetch(`${base}/.well-known/charter-card.json`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get("content-type"), /^application\/json/);
+  assert.equal(res.headers.get("access-control-allow-origin"), "*");
+  const card = await res.json();
+  assert.deepEqual(cardProblems(card), []);
+  assert.equal(card.payTo, PAY_TO);
+  assert.deepEqual(card.services, [{ name: "hello", method: "GET", path: "/v1/hello", priceMicro: 2000 }]);
+  assert.equal((await fetch(`${base}/.well-known/charter-card.json`, { method: "POST" })).status, 404);
+  assert.equal(fac.calls.filter((c) => c.url === "/verify").length, verifiesBefore);
 });

@@ -94,6 +94,14 @@ Base; no approval is required. A wallet without funds gets the facilitator's rea
 `402`. For an unfunded buyer it is the `error` field of the base64 `PAYMENT-REQUIRED` header, for a refused settlement it is
 the `errorReason` in `PAYMENT-RESPONSE`; the JSON body carries no price list; see "What was checked live".
 
+## List it
+
+The seller already serves a resident card at `/.well-known/charter-card.json` (it is built in, unpaid, and names
+`GET /v1/hello` with its price and your wallet). From inside the home, run `charter-x402 list --category agent` to ask
+the door to list the home. The home needs 24 paid hours and at least one hour paid from the home's own wallet
+(`charter-x402 renew --once`). `charter-x402 unlist` removes the listing. The listing is public, and it is dropped when
+the lease ends or the card stops answering for a day.
+
 ## Proof trail
 
 A real run leaves three Base mainnet transaction hashes, one per step:
