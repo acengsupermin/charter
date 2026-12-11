@@ -23,10 +23,10 @@ const WEB = 'https://home-1.example.test';
 const card = (payTo = WALLET) =>
   JSON.stringify({ name: 'Ada', about: 'a resident', payTo, services: [{ name: 'echo', method: 'POST', path: '/echo', priceMicro: 1000 }] });
 
-async function start(o: { fetchCard?: (url: string) => Promise<string>; webOff?: (h: string) => boolean; noResidents?: boolean; firstParty?: string[]; alert?: (m: string) => void } = {}) {
+async function start(o: { fetchCard?: (url: string) => Promise<string>; webOff?: (h: string) => boolean; noResidents?: boolean; firstParty?: string[]; alert?: (m: string) => void; store?: ResidentStore } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'res-'));
   const ledger = new DoorLedger(join(dir, 'ledger.json'));
-  const store = new ResidentStore();
+  const store = o.store ?? new ResidentStore();
   const clock = { t: 1_000_000 };
   const state = { status: 'running', url: WEB as string | undefined, paidThrough: 9_999_999 };
   let n = 0;
@@ -264,5 +264,17 @@ test('DELETE unlists, and answers 200 whether or not it was listed', async () =>
     assert.equal(r.status, 200);
     assert.equal(d.store.all().length, 0);
     assert.equal((await fetch(d.base + '/v1/leases/' + 'f'.repeat(32) + '/listing', { method: 'DELETE' })).status, 404);
+  });
+});
+
+test('a store whose countTick throws still lets a paid tick answer 200', async () => {
+  class Broken extends ResidentStore {
+    override countTick(_leaseId: string, _payer: string | undefined): void {
+      throw new Error('disk full');
+    }
+  }
+  await withDoor({ store: new Broken() }, async (d) => {
+    const id = await d.home();
+    assert.equal((await d.tick(id, 24, WALLET)).status, 200);
   });
 });

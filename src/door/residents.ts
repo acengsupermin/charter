@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { DoorLease } from './ledger.js';
+import { safeFetch } from './safe-fetch.js';
 
 export const RESIDENTS_FILE = 'residents.json';
 export const RESIDENT_CATEGORIES = ['inference', 'data', 'search', 'compute', 'agent', 'other'] as const;
@@ -167,4 +168,91 @@ export function homeFacts(leases: DoorLease[], homeId: string): { residentSince:
 /** Not stopped, and ticked within the last two hours. */
 export function leaseLive(l: DoorLease, now: number): boolean {
   return !l.stopped && l.lastTickAt !== undefined && now - l.lastTickAt <= LIVE_MS;
+}
+
+/**
+ * One pass over every listing. A listing goes when its lease is gone, no longer live, or its home lost its
+ * web name. Otherwise its card is fetched: a card that parses with `payTo` equal to the listed wallet counts
+ * as seen; anything else starts (or continues) a run of failures, and the listing goes once that run is
+ * CARD_GRACE_MS old. A first-ever failed check never removes: the 24 hours start at that failure. One
+ * listing's error never stops the pass.
+ */
+export async function checkResidents(d: {
+  store: ResidentStore;
+  lease: (leaseId: string) => DoorLease | undefined;
+  webOff: (homeId: string) => boolean;
+  fetchCard: (url: string) => Promise<string>;
+  now: () => number;
+  log?: (m: string) => void;
+}): Promise<void> {
+  for (const l of d.store.all()) {
+    try {
+      const now = d.now();
+      const lease = d.lease(l.leaseId);
+      if (!lease || !leaseLive(lease, now) || d.webOff(l.homeId)) {
+        d.store.remove(l.homeId);
+        d.log?.(`resident ${l.homeId} unlisted: its lease or web name ended`);
+        continue;
+      }
+      let ok = false;
+      try {
+        ok = parseCard(await d.fetchCard(l.web + CARD_PATH))?.payTo === l.wallet;
+      } catch {
+        ok = false;
+      }
+      if (ok) {
+        d.store.cardOk(l.homeId, now);
+        continue;
+      }
+      d.store.cardFailed(l.homeId, now);
+      const since = d.store.get(l.homeId)?.cardFailingSince;
+      if (since !== undefined && now - since >= CARD_GRACE_MS) {
+        d.store.remove(l.homeId);
+        d.log?.(`resident ${l.homeId} unlisted: its card failed for 24 hours`);
+      }
+    } catch (e) {
+      d.log?.(`resident ${l.homeId} check failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+}
+
+/**
+ * Reads a resident's card for the door: https only, exactly CARD_PATH, no query or hash, through safeFetch
+ * (no redirect, no private address, CARD_MAX_BYTES), and a 2xx answer.
+ */
+export function doorFetchCard(): (url: string) => Promise<string> {
+  return async (url) => {
+    let u: URL;
+    try {
+      u = new URL(url);
+    } catch {
+      throw new Error('card url is not a url');
+    }
+    if (u.protocol !== 'https:' || u.pathname !== CARD_PATH || u.search !== '' || u.hash !== '') throw new Error('card url refused');
+    const res = await safeFetch(url, { maxBytes: CARD_MAX_BYTES });
+    if (res.status < 200 || res.status > 299) throw new Error(`card answered ${res.status}`);
+    return await res.text();
+  };
+}
+
+/** `charter-door residents list` and `residents remove <homeId>`: what the operator sees and can take down. */
+export function residentsCommand(args: string[], env: NodeJS.ProcessEnv, out: (m: string) => void): number {
+  const usage = (): number => {
+    out('usage: charter-door residents list | residents remove <homeId (16 hex)>');
+    return 2;
+  };
+  const [verb, homeId] = args;
+  const isList = verb === 'list' && args.length === 1;
+  const isRemove = verb === 'remove' && args.length === 2 && homeId !== undefined && /^[0-9a-f]{16}$/.test(homeId);
+  if (!isList && !isRemove) return usage();
+  const dataDir = env.CHARTER_DATA_DIR?.trim();
+  if (!dataDir) return (out('CHARTER_DATA_DIR is required'), 2);
+  const store = new ResidentStore(join(dataDir, RESIDENTS_FILE));
+  if (isList) {
+    const all = store.all();
+    out(all.length ? all.map((l) => `${l.homeId} ${l.web} ${l.category} ${l.wallet} ${new Date(l.listedAt).toISOString()}`).join('\n') : 'no home is listed');
+    return 0;
+  }
+  out(store.remove(homeId!) ? `removed ${homeId}` : `${homeId} was not listed`);
+  return 0;
 }

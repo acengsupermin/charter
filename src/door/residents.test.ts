@@ -4,7 +4,7 @@ import { mkdtempSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DoorLease } from './ledger.js';
-import { homeFacts, leaseLive, parseCard, ResidentStore, type ResidentListing } from './residents.js';
+import { CARD_GRACE_MS, CARD_PATH, checkResidents, doorFetchCard, homeFacts, leaseLive, parseCard, residentsCommand, RESIDENTS_FILE, ResidentStore, type ResidentListing } from './residents.js';
 
 const PAY = '0xAbC0000000000000000000000000000000000001';
 const good = () => ({
@@ -135,4 +135,133 @@ test('a store with a file gives back its listings and counters to a second insta
   assert.equal(b.byLease('lease-1')?.cardFailingSince, 9);
   assert.equal(statSync(file).mode & 0o777, 0o600);
   assert.deepEqual(new ResidentStore(join(tmpdir(), 'nonexistent-residents-dir', 'r.json')).all(), []);
+});
+
+// ---- the hourly check, the operator command ----
+
+const HOUR = 3_600_000;
+const NOW = 100 * HOUR;
+const WALLET = '0x' + 'ab'.repeat(20);
+const entry = (n: number, patch: Partial<ResidentListing> = {}): ResidentListing => ({
+  homeId: n.toString(16).padStart(16, '0'), leaseId: `lease-${n}`, web: `https://h${n}.example.test`, category: 'inference',
+  wallet: WALLET, listedAt: 1, selfPaidHours: 0, ...patch,
+});
+const liveLease = (id: string): DoorLease => ({ leaseId: id, stopped: false, lastTickAt: NOW - 1000 }) as unknown as DoorLease;
+
+function pass(store: ResidentStore, o: { now?: number; leases?: Record<string, DoorLease>; webOff?: (h: string) => boolean; fetchCard?: (u: string) => Promise<string> } = {}) {
+  const logs: string[] = [];
+  const urls: string[] = [];
+  const run = () =>
+    checkResidents({
+      store,
+      lease: (id) => (o.leases ? o.leases[id] : liveLease(id)),
+      webOff: o.webOff ?? (() => false),
+      fetchCard: o.fetchCard ?? (async (u) => (urls.push(u), card({ payTo: WALLET }))),
+      now: () => o.now ?? NOW,
+      log: (m) => logs.push(m),
+    });
+  return { run, logs, urls };
+}
+
+test('checkResidents removes a listing whose lease stopped, lapsed or lost its web name', async () => {
+  const store = new ResidentStore();
+  for (const n of [1, 2, 3, 4, 5]) store.put(entry(n));
+  const leases: Record<string, DoorLease> = {
+    'lease-1': { ...liveLease('lease-1'), stopped: true } as DoorLease,
+    'lease-2': { ...liveLease('lease-2'), lastTickAt: NOW - 3 * HOUR } as DoorLease,
+    'lease-4': liveLease('lease-4'),
+    'lease-5': liveLease('lease-5'),
+  };
+  const p = pass(store, { leases, webOff: (h) => h === entry(4).homeId });
+  await p.run();
+  assert.deepEqual(store.all().map((l) => l.homeId), [entry(5).homeId]);
+  assert.equal(p.logs.length, 4);
+  assert.deepEqual(p.urls, ['https://h5.example.test' + CARD_PATH]);
+});
+
+test('checkResidents keeps a listing through 23 hours of failed cards and removes it at 24', async () => {
+  const store = new ResidentStore();
+  store.put(entry(1, { cardSeenAt: 1 }));
+  const bad = async () => { throw new Error('down'); };
+  const leases = { 'lease-1': { stopped: false, lastTickAt: NOW + 48 * HOUR } as unknown as DoorLease };
+  await pass(store, { now: NOW, leases, fetchCard: bad }).run();
+  assert.equal(store.get(entry(1).homeId)!.cardFailingSince, NOW);
+  await pass(store, { now: NOW + 23 * HOUR, leases, fetchCard: bad }).run();
+  assert.ok(store.get(entry(1).homeId));
+  await pass(store, { now: NOW + CARD_GRACE_MS, leases, fetchCard: bad }).run();
+  assert.equal(store.get(entry(1).homeId), undefined);
+});
+
+test('a listing with no cardSeenAt whose first check fails is kept: the 24 hours start at that failure', async () => {
+  const store = new ResidentStore();
+  store.put(entry(1));
+  await pass(store, { fetchCard: async () => 'not json' }).run();
+  assert.equal(store.get(entry(1).homeId)!.cardFailingSince, NOW);
+});
+
+test('checkResidents marks a card whose payTo changed as failed, and a good card clears the failure', async () => {
+  const store = new ResidentStore();
+  store.put(entry(1));
+  await pass(store, { fetchCard: async () => card({ payTo: '0x' + '11'.repeat(20) }) }).run();
+  assert.equal(store.get(entry(1).homeId)!.cardFailingSince, NOW);
+  await pass(store, { now: NOW + HOUR }).run();
+  const l = store.get(entry(1).homeId)!;
+  assert.equal(l.cardSeenAt, NOW + HOUR);
+  assert.equal(l.cardFailingSince, undefined);
+});
+
+test('one card that throws does not stop the others being checked', async () => {
+  const store = new ResidentStore();
+  store.put(entry(1));
+  store.put(entry(2));
+  const p = pass(store, { fetchCard: async (u) => { if (u.includes('h1.')) throw new Error('boom'); return card({ payTo: WALLET }); } });
+  await p.run();
+  assert.equal(store.get(entry(1).homeId)!.cardFailingSince, NOW);
+  assert.equal(store.get(entry(2).homeId)!.cardSeenAt, NOW);
+});
+
+test('one lease lookup that throws does not stop the others', async () => {
+  const store = new ResidentStore();
+  store.put(entry(1));
+  store.put(entry(2));
+  const logs: string[] = [];
+  await checkResidents({
+    store, lease: (id) => { if (id === 'lease-1') throw new Error('bad ledger'); return liveLease(id); },
+    webOff: () => false, fetchCard: async () => card({ payTo: WALLET }), now: () => NOW, log: (m) => logs.push(m),
+  });
+  assert.equal(store.get(entry(2).homeId)!.cardSeenAt, NOW);
+  assert.equal(logs.length, 1);
+});
+
+test('doorFetchCard refuses a non-https url, another path, a query and a hash before any network call', async () => {
+  const f = doorFetchCard();
+  for (const u of [
+    'http://h.example.test' + CARD_PATH,
+    'https://h.example.test/other.json',
+    'https://h.example.test' + CARD_PATH + '?x=1',
+    'https://h.example.test' + CARD_PATH + '#x',
+    'not a url',
+  ]) await assert.rejects(f(u), u);
+});
+
+test('residents remove <homeId> removes it and says so; a bad id prints the usage and returns 2', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rescmd-'));
+  const store = new ResidentStore(join(dir, RESIDENTS_FILE));
+  store.put(entry(1));
+  const out: string[] = [];
+  const env = { CHARTER_DATA_DIR: dir };
+  assert.equal(residentsCommand(['list'], env, (m) => out.push(m)), 0);
+  assert.match(out[0]!, /0000000000000001 https:\/\/h1\.example\.test inference 0xabab/);
+  assert.equal(residentsCommand(['remove', entry(1).homeId], env, (m) => out.push(m)), 0);
+  assert.equal(out[1], `removed ${entry(1).homeId}`);
+  assert.equal(residentsCommand(['remove', entry(1).homeId], env, (m) => out.push(m)), 0);
+  assert.equal(out[2], `${entry(1).homeId} was not listed`);
+  assert.equal(residentsCommand(['list'], env, (m) => out.push(m)), 0);
+  assert.equal(out[3], 'no home is listed');
+  const usage = 'usage: charter-door residents list | residents remove <homeId (16 hex)>';
+  assert.equal(residentsCommand(['remove', 'xyz'], env, (m) => out.push(m)), 2);
+  assert.equal(out[4], usage);
+  assert.equal(residentsCommand([], env, (m) => out.push(m)), 2);
+  assert.equal(residentsCommand(['list'], {}, (m) => out.push(m)), 2);
+  assert.equal(out.at(-1), 'CHARTER_DATA_DIR is required');
 });

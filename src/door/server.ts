@@ -1521,11 +1521,11 @@ export function doorApp(deps: DoorDeps): express.Express {
       if (!parsed) return void res.status(422).json({ error: 'card_invalid' });
       if (parsed.payTo !== wallet) return void res.status(422).json({ error: 'card_wallet_mismatch' });
       residents.store.put({ homeId, leaseId: id, web, category, wallet, listedAt: now(), selfPaidHours: 0, cardSeenAt: now() });
-      try {
-        residents.alert?.(`resident listed: ${web} (${category})`);
-      } catch {
-        // An alert that fails never fails the listing.
-      }
+      // An alert that fails, throws or rejects never fails the listing.
+      const msg = `resident listed: ${web} (${category})`;
+      void Promise.resolve()
+        .then(() => residents.alert?.(msg))
+        .catch(() => undefined);
       res.status(201).json({ listed: true, web, card });
     });
 
