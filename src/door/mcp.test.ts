@@ -10,7 +10,8 @@ import type { HostApi } from '../tenant/host-api.js';
 import { listedRegistry, OFFER } from '../tenant/test-host.js';
 import type { Lease } from '../types.js';
 import { GrantStore } from './grants.js';
-import { DoorLedger } from './ledger.js';
+import { ResidentStore } from './residents.js';
+import { DoorLedger, snapshotOffer } from './ledger.js';
 import { MCP_POSTS_PER_MINUTE, MCP_TOOLS } from './mcp.js';
 import { doorApp, type DoorDeps } from './server.js';
 import { privateKeyToAccount } from 'viem/accounts';
@@ -80,7 +81,7 @@ test('POST /mcp speaks MCP: it initializes and lists exactly the free tools', as
     assert.equal(c.getServerVersion()?.name, 'charter');
     const { tools } = await c.listTools();
     assert.deepEqual(tools.map((t) => t.name).sort(), [...MCP_TOOLS].sort());
-    assert.deepEqual([...MCP_TOOLS].sort(), ['charter_grant_pitch', 'charter_grant_status', 'charter_how_to_rent', 'charter_lease', 'charter_offers', 'charter_receipt', 'charter_referral_status']);
+    assert.deepEqual([...MCP_TOOLS].sort(), ['charter_grant_pitch', 'charter_grant_status', 'charter_how_to_rent', 'charter_lease', 'charter_offers', 'charter_receipt', 'charter_referral_status', 'charter_residents']);
     // No tool here pays or holds a wallet, and every description says it is free.
     for (const t of tools) {
       assert.match(t.description ?? '', /^Free\./, t.name);
@@ -101,6 +102,40 @@ test('charter_offers returns what GET /v1/offers returns', async () => {
     assert.match(textOf(r), new RegExp(OFFER_ID));
   } finally {
     await d.close();
+  }
+});
+
+test('charter_residents returns what GET /v1/residents returns, and says so when the door lists none', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'door-mcp-res-'));
+  const ledger = new DoorLedger(join(dir, 'ledger.json'));
+  const store = new ResidentStore();
+  const web = 'https://home-1.example.test';
+  const wallet = '0x' + 'ab'.repeat(20);
+  ledger.open({ leaseId: LEASE, offerId: OFFER_ID, createdAt: 1_000, offer: snapshotOffer(OFFER), homeId: 'cd'.repeat(8) });
+  ledger.hostTick(LEASE, 1_000_000);
+  store.put({ homeId: 'cd'.repeat(8), leaseId: LEASE, web, category: 'data', wallet, listedAt: 1_000_000, selfPaidHours: 0, cardSeenAt: 1_000_000 });
+  const d = await start({ ledger, residents: { store, fetchCard: async () => '', firstParty: new Set() } });
+  try {
+    const direct = await (await fetch(`${d.base}/v1/residents`)).json();
+    assert.equal(direct.length, 1);
+    const c = await d.client();
+    const r = await c.callTool({ name: 'charter_residents', arguments: {} });
+    assert.equal(isError(r), false, textOf(r));
+    assert.deepEqual(JSON.parse(textOf(r)), direct);
+    assert.equal(JSON.parse(textOf(r))[0].web, web);
+    assert.equal(JSON.parse(textOf(r))[0].category, 'data');
+  } finally {
+    await d.close();
+  }
+
+  const off = await start();
+  try {
+    const c = await off.client();
+    const r = await c.callTool({ name: 'charter_residents', arguments: {} });
+    assert.equal(isError(r), true);
+    assert.match(textOf(r), /residents/);
+  } finally {
+    await off.close();
   }
 });
 
