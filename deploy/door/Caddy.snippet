@@ -39,10 +39,13 @@
 	# because the popup needs its opener link; the SDK refuses same-origin.
 	# Caddy runs a header directive with no matcher AFTER the matched ones, so a general Content-Security-Policy
 	# would overwrite the approval page's (seen live 2026-11-25). Each policy therefore has its own matcher.
-	@notallow not path /allow /allow.html /allow.js
+	@notallow not path /allow /allow.html /allow.js /residents /residents.html /residents.js
 	header @notallow Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
 	@allow path /allow /allow.html /allow.js
 	header @allow Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self' https://keys.coinbase.com https://rpc.wallet.coinbase.com https://chain-proxy.wallet.coinbase.com https://mainnet.base.org; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
+	# The residents page reads each resident's card from that resident's own home, so connect-src takes any https origin there and only there.
+	@residents path /residents /residents.html /residents.js
+	header @residents Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self' https:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
 	reverse_proxy charter-door:3701
 }
 
