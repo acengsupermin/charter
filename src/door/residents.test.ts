@@ -64,6 +64,18 @@ test('homeFacts adds paid hours over every lease of the home and takes the earli
   assert.deepEqual(homeFacts(ls, 'C'), { residentSince: 0, paidHours: 0 });
 });
 
+test('leaseLive keeps a lease that paid ahead until its paid time runs out, plus one interval and ten minutes', () => {
+  const H = 3_600_000;
+  const M = 60_000;
+  const start = 1_000 * H;
+  // 24 hourly ticks paid within the first minutes: the last tick is old, the paid time is not.
+  const ahead = lease({ createdAt: start, lastTickAt: start + 5 * M, ticksPaidToHost: 24 });
+  assert.equal(leaseLive(ahead, start + 20 * H), true);
+  assert.equal(leaseLive(ahead, start + 25 * H + 10 * M), true);
+  assert.equal(leaseLive(ahead, start + 25 * H + 10 * M + 1), false);
+  assert.equal(leaseLive({ ...ahead, stopped: true }, start + 20 * H), false);
+});
+
 test('leaseLive is false for a stopped lease and for one whose last tick is over two intervals and ten minutes old', () => {
   const H = 3_600_000;
   const M = 60_000;

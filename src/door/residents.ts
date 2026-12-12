@@ -166,9 +166,16 @@ export function homeFacts(leases: DoorLease[], homeId: string): { residentSince:
   return { residentSince, paidHours };
 }
 
-/** Not stopped, and ticked within two of its own intervals plus ten minutes. */
+/**
+ * Not stopped, and either ticked within two of its own intervals plus ten minutes, or still inside the time
+ * its accepted ticks paid for (from its start, one interval per tick) plus one interval and ten minutes. The
+ * second rule keeps a lease that paid several intervals ahead listed until that paid time runs out.
+ */
 export function leaseLive(l: DoorLease, now: number): boolean {
-  return !l.stopped && l.lastTickAt !== undefined && now - l.lastTickAt <= 2 * l.offer.intervalSeconds * 1000 + LIVE_SLACK_MS;
+  if (l.stopped) return false;
+  const interval = l.offer.intervalSeconds * 1000;
+  if (l.lastTickAt !== undefined && now - l.lastTickAt <= 2 * interval + LIVE_SLACK_MS) return true;
+  return l.ticksPaidToHost > 0 && now <= l.createdAt + l.ticksPaidToHost * interval + interval + LIVE_SLACK_MS;
 }
 
 /**
