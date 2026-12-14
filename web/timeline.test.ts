@@ -55,3 +55,9 @@ test('a stale status never adds an event: the lease only moves forward', () => {
   observe(s, { ...base, state: 'awaiting_first_tick' }, 3_000);
   assert.equal(s.events.length, 1);
 });
+
+test('a closed reason named like an Object.prototype member reads as a plain close (#627)', () => {
+  const s = newTimeline();
+  observe(s, { ...base, state: 'closed', closedReason: 'constructor' as Lease['closedReason'] }, 2_000);
+  assert.ok(texts(s).includes('Lease closed.'), texts(s).join(' | '));
+});
