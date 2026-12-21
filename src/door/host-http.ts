@@ -1019,7 +1019,11 @@ export function settleReasonOfAnswer(header: string | null): string | undefined 
 /** A host answer's body as text, refused as a bad answer once it passes MAX_HOST_ANSWER_BYTES. */
 async function answerText(res: Response): Promise<string> {
   const declared = Number(res.headers.get('content-length'));
-  if (Number.isSafeInteger(declared) && declared > MAX_HOST_ANSWER_BYTES) {
+  // A declared length is the encoded size: only for an absent/identity encoding does it bound the
+  // decoded body the cap measures, so only then may it refuse early. The streaming cap below still
+  // bounds the decoded body for every encoding.
+  const encoding = (res.headers.get('content-encoding') ?? '').trim().toLowerCase();
+  if ((encoding === '' || encoding === 'identity') && Number.isSafeInteger(declared) && declared > MAX_HOST_ANSWER_BYTES) {
     await res.body?.cancel().catch(() => undefined);
     throw new HostError(502, 'bad_host_answer');
   }
@@ -1037,7 +1041,8 @@ async function answerText(res: Response): Promise<string> {
     }
     chunks.push(value);
   }
-  return Buffer.concat(chunks).toString('utf8');
+  // TextDecoder, as res.text() decoded: a leading BOM is stripped, not kept for JSON.parse to refuse.
+  return new TextDecoder().decode(Buffer.concat(chunks));
 }
 
 function hostErrorOf(a: Answer): HostError {
