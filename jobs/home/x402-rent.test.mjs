@@ -180,11 +180,12 @@ test('the pin policy signs only exact USDC on Base to the quoted payee, at or un
 
 /** Pinata's door and upload host, scripted. `paid` answers the paid POST. */
 function pinata({ price = '1200', paid = () => json(200, { url: 'https://uploads.example/signed' }), upload = () => json(200, { data: { cid: CID } }) } = {}) {
-  const w = { calls: [], policy: null, form: null };
+  const w = { calls: [], policy: null, form: null, signals: [] };
   w.deps = {
     address: '0x' + 'a'.repeat(40),
     fetch: async (url, init) => {
       w.calls.push(`${init?.method ?? 'GET'} ${url}`);
+      w.signals.push(init?.signal);
       if (String(url).startsWith(PINATA_402)) return json(402, {}, { 'payment-required': header([offer({ amount: price })]) });
       w.form = init.body;
       return upload();
@@ -193,6 +194,7 @@ function pinata({ price = '1200', paid = () => json(200, { url: 'https://uploads
       w.policy = { payTo, max };
       return async (url, init) => {
         w.calls.push(`PAID ${init?.method} ${url}`);
+        w.signals.push(init?.signal);
         return paid();
       };
     },
@@ -463,6 +465,10 @@ test('every door and Pinata call carries a deadline, so a hanging answer cannot 
   const dir = mkdtempSync(join(tmpdir(), 'receipt-'));
   await declareReceipt({ door: 'https://door.example', leaseId: LEASE, sha256: 'ab'.repeat(32), bytes: 5 }, { fetch, saveDir: dir });
   await listHome({ door: 'https://d', leaseId: LEASE, category: 'data', wallet: WALLET }, { fetch });
-  assert.equal(signals.length, 2);
+  const w = pinata();
+  await pinFile({ bytes: BYTES, name: 'a.txt', base: PINATA_402, max: 10_000n }, w.deps);
+  assert.equal(w.signals.length, 3, 'probe, paid leg and the multipart upload itself');
+  signals.push(...w.signals);
+  assert.equal(signals.length, 5);
   for (const s of signals) assert.ok(s instanceof AbortSignal, 'a deadline signal is passed');
 });

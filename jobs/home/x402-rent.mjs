@@ -45,7 +45,10 @@ const NAP_MS = 10 * 60_000;
  * with a funded wallet — and without the bound a broken or hostile endpoint is buffered whole. */
 const ANSWER_MS = 60_000;
 const ANSWER_MAX = 1024 * 1024;
-const deadline = () => AbortSignal.timeout(ANSWER_MS);
+const deadline = (ms = ANSWER_MS) => AbortSignal.timeout(ms);
+/** The upload leg carries the file itself, so it gets longer than a small JSON answer — but still a
+ * bound: a signed endpoint that hangs after payment settled must not stall `pin` for good. */
+const UPLOAD_MS = 10 * 60_000;
 
 /** The answer's text, read as it streams and refused past the bound rather than buffered whole. */
 async function answerText(res) {
@@ -149,7 +152,7 @@ export async function pinFile({ bytes, name, base = PINATA_402, max }, deps) {
   form.append('file', new Blob([bytes], { type: 'application/octet-stream' }), name);
   form.append('network', 'public');
   form.append('name', name);
-  const up = await deps.fetch(signed.url, { method: 'POST', body: form });
+  const up = await deps.fetch(signed.url, { method: 'POST', body: form, signal: deadline(UPLOAD_MS) });
   if (!up.ok) throw new Error(`Pinata was paid but the upload answered ${up.status}: ${JSON.stringify(await body(up)).slice(0, 200)}`);
   const cid = (await body(up)).data?.cid;
   if (typeof cid !== 'string' || !CID.test(cid)) throw new Error('Pinata was paid and took the upload but answered no CID');
