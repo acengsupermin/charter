@@ -305,7 +305,7 @@ test('main refuses an unknown or valueless flag instead of silently using a defa
 const WALLET = '0x' + 'ab'.repeat(20);
 const stubFetch = (status, json, calls = []) => async (url, init) => {
   calls.push({ url, init });
-  return { status, ok: status < 400, text: async () => (json === undefined ? '' : JSON.stringify(json)) };
+  return new Response(json === undefined ? '' : JSON.stringify(json), { status });
 };
 
 test('RESIDENT_CATEGORIES is the six words', () => {
@@ -442,4 +442,27 @@ test('backup and restore are commands with flags of their own, refused by name w
   await assert.rejects(main(['backup', '--evry', '6h'], {}), /unknown option --evry/);
   await assert.rejects(main(['restore', '--from'], {}), /--from needs a value/);
   await assert.rejects(main(['restore', '--keep', '2'], {}), /unknown option --keep/);
+});
+
+test('an answer past the bound is refused as it streams, not read whole and trusted', async () => {
+  // A door (or a CHARTER_DOOR_URL pointed elsewhere) answering megabytes of JSON: the receipt is
+  // small, so a body this size is not one, and buffering it whole is the fault.
+  const dir = mkdtempSync(join(tmpdir(), 'receipt-'));
+  const huge = () => new Response(JSON.stringify({ signature: 'sig', pad: 'a'.repeat(2 * 1024 * 1024) }), { status: 200 });
+  await assert.rejects(
+    declareReceipt({ door: 'https://door.example', leaseId: LEASE, sha256: 'ab'.repeat(32), bytes: 5 }, { fetch: async () => huge(), saveDir: dir }),
+    /too large/,
+  );
+  const r = await listHome({ door: 'https://d', leaseId: LEASE, category: 'data', wallet: WALLET }, { fetch: async () => huge() });
+  assert.equal(r.body, undefined);
+});
+
+test('every door and Pinata call carries a deadline, so a hanging answer cannot stall renew for good', async () => {
+  const signals = [];
+  const fetch = async (url, init) => (signals.push(init?.signal), json(200, { signature: 'sig' }));
+  const dir = mkdtempSync(join(tmpdir(), 'receipt-'));
+  await declareReceipt({ door: 'https://door.example', leaseId: LEASE, sha256: 'ab'.repeat(32), bytes: 5 }, { fetch, saveDir: dir });
+  await listHome({ door: 'https://d', leaseId: LEASE, category: 'data', wallet: WALLET }, { fetch });
+  assert.equal(signals.length, 2);
+  for (const s of signals) assert.ok(s instanceof AbortSignal, 'a deadline signal is passed');
 });
