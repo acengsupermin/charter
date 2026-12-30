@@ -19,7 +19,7 @@ import { cleanAccess } from '../access.js';
 export const MCP_POSTS_PER_MINUTE = 60;
 export const MCP_TOOLS = ['charter_offers', 'charter_lease', 'charter_receipt', 'charter_grant_pitch', 'charter_grant_status', 'charter_referral_status', 'charter_residents', 'charter_bounties', 'charter_how_to_rent'] as const;
 
-/** The most one post is answered with, and the most held at once for all posts under way. A request past either gets a short error. */
+/** The most a post with several requests is answered with, and the most held at once for all posts under way. A request past either gets a short error. */
 export const MCP_ANSWER_BYTES = 2 * 1024 * 1024;
 export const MCP_ANSWERS_BYTES = 32 * 1024 * 1024;
 
@@ -366,6 +366,8 @@ export function mountMcp(app: express.Express, now: () => number, opts: { receip
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     // The answer to a post is held until its client has read it, so each result is counted as it comes in and
     // given back when the response closes.
+    // One request alone is answered in full: a finished job's output can be over MCP_ANSWER_BYTES as text.
+    const alone = !Array.isArray(req.body) || req.body.length === 1;
     let bytes = 0;
     let closed = false;
     let unread: NodeJS.Timeout | undefined;
@@ -374,8 +376,8 @@ export function mountMcp(app: express.Express, now: () => number, opts: { receip
       if (closed || !('result' in message)) return send(message, options);
       const size = Buffer.byteLength(JSON.stringify(message));
       const over =
-        bytes + size > MCP_ANSWER_BYTES
-          ? `answer_too_large: one post is answered with at most ${MCP_ANSWER_BYTES} bytes. Send fewer requests in a post.`
+        !alone && bytes + size > MCP_ANSWER_BYTES
+          ? `answer_too_large: a post with several requests is answered with at most ${MCP_ANSWER_BYTES} bytes. Send fewer requests in a post.`
           : held + size > MCP_ANSWERS_BYTES
             ? 'busy: too many answers are under way. Wait a minute and ask again.'
             : undefined;

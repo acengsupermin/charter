@@ -6,6 +6,9 @@ import { MCP_ANSWERS_BYTES, MCP_ANSWER_BYTES, mountMcp } from './mcp.js';
 
 const HEADERS = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' };
 const OFFERS_BYTES = 300 * 1024;
+const PARTS = 16;
+const PART_BYTES = 48 * 1024;
+const leaseCall = { jsonrpc: '2.0', id: 'lease', method: 'tools/call', params: { name: 'charter_lease', arguments: { leaseId: 'ab'.repeat(16) } } };
 const offersCall = (id: number) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'charter_offers', arguments: {} } });
 const waiting = { jsonrpc: '2.0', id: 'waiting', method: 'tools/call', params: { name: 'charter_referral_status', arguments: { address: `0x${'ab'.repeat(20)}` } } };
 const batch = (n: number) => Array.from({ length: n }, (_, id) => offersCall(id));
@@ -22,6 +25,14 @@ async function start(opts: { unreadMs?: number } = {}) {
   // A call that stays under way.
   app.get('/v1/referrals/:address', () => undefined);
   app.get('/v1/offers', (_req, res) => void res.json(['x'.repeat(OFFERS_BYTES)]));
+  // A finished job with the most output that is read: a JSON string whose bytes are not UTF-8, so each one grows.
+  const output = Buffer.alloc(PARTS * PART_BYTES, 0xff);
+  output[0] = output[output.length - 1] = 0x22;
+  app.get('/v1/leases/:id', (_req, res) => void res.json({ lease: { state: 'done', outputParts: PARTS } }));
+  app.get('/v1/leases/:id/output/:part', (req, res) => {
+    const from = Number(req.params.part) * PART_BYTES;
+    res.json({ data: output.subarray(from, from + PART_BYTES).toString('base64') });
+  });
   mountMcp(app, () => 1_000_000, opts);
   const server = app.listen(0, '127.0.0.1');
   await new Promise((r) => server.once('listening', r));
@@ -61,7 +72,7 @@ async function until(ask: () => Promise<{ body: any }>, error: boolean): Promise
   }
 }
 
-test('one /mcp post is answered with at most MCP_ANSWER_BYTES of results, and a short error for each request past it', async () => {
+test('an /mcp post with several requests is answered with at most MCP_ANSWER_BYTES of results, and a short error for each request past it', async () => {
   const d = await start();
   try {
     const r = await d.post(batch(20));
@@ -74,6 +85,40 @@ test('one /mcp post is answered with at most MCP_ANSWER_BYTES of results, and a 
       assert.match(m.error.message, /^answer_too_large/);
     }
     assert.ok(r.bytes < MCP_ANSWER_BYTES + 20 * 300, `${r.bytes} bytes`);
+  } finally {
+    d.close();
+  }
+});
+
+test('a post with one request is answered in full, also past MCP_ANSWER_BYTES', async () => {
+  const d = await start();
+  try {
+    for (const body of [leaseCall, [leaseCall]]) {
+      const r = await d.post(body);
+      assert.equal(r.body.error, undefined);
+      assert.ok(r.bytes > MCP_ANSWER_BYTES, `${r.bytes} bytes`);
+      assert.equal(JSON.parse(r.body.result.content[0].text).lease.state, 'done');
+    }
+    const two = await d.post([leaseCall, offersCall(1)]);
+    assert.match(two.body.find((m: any) => m.id === 'lease').error.message, /^answer_too_large/);
+    assert.ok(two.body.find((m: any) => m.id === 1).result);
+  } finally {
+    d.close();
+  }
+});
+
+test('a post with one request counts in MCP_ANSWERS_BYTES', async () => {
+  const d = await start();
+  try {
+    for (let n = 0; n < Math.ceil(MCP_ANSWERS_BYTES / MCP_ANSWER_BYTES); n++) d.open(leaseCall, true);
+    const end = Date.now() + 10_000;
+    let error: any;
+    while (!error && Date.now() < end) {
+      error = (await d.post(leaseCall)).body.error;
+      if (!error) await new Promise((r) => setTimeout(r, 250));
+    }
+    assert.equal(error?.code, -32000);
+    assert.match(error.message, /^busy/);
   } finally {
     d.close();
   }
