@@ -26,11 +26,7 @@ export function PROBE_SCRIPT(nonce: string): string {
 
 export interface ProbeResult {
   passed: boolean;
-  /**
-   * price_too_high, wrong_output, timeout, host_error (a non-2xx answer), unreachable, or the lease's close reason.
-   * `busy` (the open answered closed busy: the host is full) is no result for a listed or hidden host: startProbes
-   * records nothing for it. A host still `probing` has no renters' leases to be full with, so there it is a failure.
-   */
+  /** price_too_high, wrong_output, timeout, host_error (a non-2xx answer), unreachable, or the lease's close reason. */
   reason?: string;
 }
 
@@ -40,11 +36,13 @@ export interface ProbeResult {
  * interval (at most PROBE_MAX_WAIT_MS) has passed, then reads the first output part: it passes when that
  * carries sha256(nonce) in hex. A refusal from the door's own capital limits (CapitalCapError,
  * DepositPendingError), or a voucher it could not check (NotCheckedError), is thrown, not failed: the host did nothing wrong.
+ * `onFull` is called when the open itself is answered closed `busy` (the host is full, and nothing was paid). Once the
+ * open is accepted, no answer of the host is "full", whatever close reason it gives.
  */
 export async function probeHost(
   api: HostApi,
   offer: Offer,
-  o: { nonce: string; probeMaxTick: Micro; now: () => number; sleep: (ms: number) => Promise<void> },
+  o: { nonce: string; probeMaxTick: Micro; now: () => number; sleep: (ms: number) => Promise<void>; onFull?: () => void },
 ): Promise<ProbeResult> {
   const job = pythonJob(PROBE_SCRIPT(o.nonce));
   const want = createHash('sha256').update(o.nonce).digest('hex');
@@ -52,7 +50,10 @@ export async function probeHost(
   if (offer.tickPrice > o.probeMaxTick) return fail('price_too_high');
   try {
     const opened = await api.open(job);
-    if (opened.state === 'closed') return fail(opened.closedReason ?? 'boot_failed');
+    if (opened.state === 'closed') {
+      if (opened.closedReason === 'busy') o.onFull?.();
+      return fail(opened.closedReason ?? 'boot_failed');
+    }
     // The door's own cost, which no ledger has.
     await api.tick(opened.leaseId, 0).finally(() => api.booked?.(opened.leaseId, 0));
     const until = o.now() + Math.min(offer.intervalSeconds * 1000, PROBE_MAX_WAIT_MS);
@@ -84,7 +85,7 @@ export async function probeHost(
  * renters' leases) records nothing: it stays due, its offer
  * is read each round, and it is asked for a lease again after PROBE_BUSY_MS (kept in memory only). A host still `probing` serves only the door and
  * cannot be full, so its `busy` is a failed probe that counts its first probe: it cannot hold the first-probe
- * line. A round still running when the next is due is not doubled.
+ * line. A lease that closes `busy` after the open was accepted is a failed probe for any host. A round still running when the next is due is not doubled.
  * Returns a stop function.
  */
 export function startProbes(d: {
@@ -137,8 +138,9 @@ export function startProbes(d: {
     if (full !== undefined && d.now() - full < PROBE_BUSY_MS) return;
     busyAt.delete(hostId);
     try {
-      const res = await probeHost(d.apiOf(offer), offer, { nonce: randomBytes(16).toString('hex'), probeMaxTick: d.largeHosts?.has(hostId) ? LARGE_MAX_TICK : d.probeMaxTick, now: d.now, sleep });
-      if (!res.passed && res.reason === 'busy' && r.state !== 'probing') {
+      let hostFull = false;
+      const res = await probeHost(d.apiOf(offer), offer, { nonce: randomBytes(16).toString('hex'), probeMaxTick: d.largeHosts?.has(hostId) ? LARGE_MAX_TICK : d.probeMaxTick, now: d.now, sleep, onFull: () => void (hostFull = true) });
+      if (hostFull && r.state !== 'probing') {
         busyAt.set(hostId, d.now());
         d.log(`probe ${r.url}: host busy, tried again in an hour`);
         return;
