@@ -14,7 +14,7 @@ const waiting = { jsonrpc: '2.0', id: 'waiting', method: 'tools/call', params: {
 const batch = (n: number) => Array.from({ length: n }, (_, id) => offersCall(id));
 
 /** /mcp alone, over an offers route whose answer has a known size. */
-async function start(opts: { unreadMs?: number } = {}) {
+async function start(opts: { unreadMs?: number; offersBytes?: number } = {}) {
   const app = express();
   app.use(express.json({ limit: '32kb' }));
   // An answer nobody reads: how much of it the system's own buffers take differs, so the socket itself takes none.
@@ -24,7 +24,7 @@ async function start(opts: { unreadMs?: number } = {}) {
   });
   // A call that stays under way.
   app.get('/v1/referrals/:address', () => undefined);
-  app.get('/v1/offers', (_req, res) => void res.json(['x'.repeat(OFFERS_BYTES)]));
+  app.get('/v1/offers', (_req, res) => void res.json(['x'.repeat(opts.offersBytes ?? OFFERS_BYTES)]));
   // A finished job with the most output that is read: a JSON string whose bytes are not UTF-8, so each one grows.
   const output = Buffer.alloc(PARTS * PART_BYTES, 0xff);
   output[0] = output[output.length - 1] = 0x22;
@@ -119,6 +119,36 @@ test('a post with one request counts in MCP_ANSWERS_BYTES', async () => {
     }
     assert.equal(error?.code, -32000);
     assert.match(error.message, /^busy/);
+  } finally {
+    d.close();
+  }
+});
+
+/** An initialize with `n` members of the wrong type, each one issue in the error. */
+const wrongInit = (n: number) => ({
+  jsonrpc: '2.0', id: 1, method: 'initialize',
+  params: { protocolVersion: '2025-06-18', clientInfo: { name: 'test', version: '0' }, capabilities: { experimental: Object.fromEntries(Array.from({ length: n }, (_, i) => [`m${i}`, 1])) } },
+});
+
+test('an /mcp error lists at most 20 issues and says how many it left out', async () => {
+  const d = await start();
+  try {
+    const twenty = (await d.post(wrongInit(20))).body.error.message;
+    assert.equal(JSON.parse(twenty).length, 20, 'twenty are all listed');
+    const many = await d.post(wrongInit(1000));
+    assert.equal(many.body.error.message, `${twenty}\n[cut: 980 more issues]`);
+  } finally {
+    d.close();
+  }
+});
+
+test('an /mcp error counts in MCP_ANSWER_BYTES as a result does', async () => {
+  const d = await start({ offersBytes: MCP_ANSWER_BYTES - 5_000 });
+  try {
+    const wrong = Array.from({ length: 99 }, (_, n) => ({ jsonrpc: '2.0', id: n + 1, method: 'tools/call', params: { name: 1 } }));
+    const r = await d.post([offersCall(0), ...wrong]);
+    assert.equal(r.body.length, 100);
+    assert.ok(r.body.some((m: any) => /^answer_too_large/.test(m.error?.message)));
   } finally {
     d.close();
   }

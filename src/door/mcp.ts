@@ -340,6 +340,19 @@ function serverFor(door: Door, receipts: boolean): McpServer {
   return server;
 }
 
+/** The SDK's error text for a request that does not fit its schema is a JSON list of issues, one for each wrong member. Only the first are kept. */
+const MAX_ISSUES = 20;
+function shortIssues(message: string): string {
+  if (!message.startsWith('[')) return message;
+  try {
+    const issues: unknown = JSON.parse(message);
+    if (!Array.isArray(issues) || issues.length <= MAX_ISSUES) return message;
+    return `${JSON.stringify(issues.slice(0, MAX_ISSUES), null, 2)}\n[cut: ${issues.length - MAX_ISSUES} more issues]`;
+  } catch {
+    return message;
+  }
+}
+
 const rpcError = (code: number, message: string) => ({ jsonrpc: '2.0', error: { code, message }, id: null });
 
 /** Mounts /mcp on the door. Call it after the JSON body parser: the transport is handed the parsed body. */
@@ -364,16 +377,17 @@ export function mountMcp(app: express.Express, now: () => number, opts: { receip
 
     const server = serverFor(doorOf(req), opts.receipts === true);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
-    // The answer to a post is held until its client has read it, so each result is counted as it comes in and
-    // given back when the response closes.
+    // The answer to a post is held until its client has read it, so each result or error is counted as it comes in
+    // and given back when the response closes.
     // One request alone is answered in full: a finished job's output can be over MCP_ANSWER_BYTES as text.
     const alone = !Array.isArray(req.body) || req.body.length === 1;
     let bytes = 0;
     let closed = false;
     let unread: NodeJS.Timeout | undefined;
     const send = transport.send.bind(transport);
-    transport.send = async (message, options) => {
-      if (closed || !('result' in message)) return send(message, options);
+    transport.send = async (said, options) => {
+      if (closed || !('result' in said || 'error' in said)) return send(said, options);
+      const message = 'error' in said ? { ...said, error: { ...said.error, message: shortIssues(said.error.message) } } : said;
       const size = Buffer.byteLength(JSON.stringify(message));
       const over =
         !alone && bytes + size > MCP_ANSWER_BYTES
