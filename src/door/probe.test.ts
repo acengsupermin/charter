@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { pythonJob } from '../jobs.js';
 import { HostError, type HostApi } from '../tenant/host-api.js';
 import type { JobSpec, Lease, Offer } from '../types.js';
@@ -120,6 +120,18 @@ test('a full host answering the open closed busy is no result: reason busy, noth
   const f = fakeHost({ openBusy: true });
   assert.deepEqual(await probeHost(f.api, OFFER, { nonce: NONCE, probeMaxTick: DEFAULT_PROBE_MAX_TICK, ...clock() }), { passed: false, reason: 'busy' });
   assert.deepEqual(f.calls, ['open']);
+});
+
+test('after an accepted open, a lease that ends closed busy is a failed probe: only the open says the host is full', async () => {
+  let full = 0;
+  const probe = (f: Fake) => probeHost(f.api, OFFER, { nonce: NONCE, probeMaxTick: DEFAULT_PROBE_MAX_TICK, onFull: () => void full++, ...clock() });
+  const atOpen = fakeHost({ openBusy: true });
+  await probe(atOpen);
+  assert.equal(full, 1, 'the open answered busy');
+  const paid = fakeHost({ closeWith: 'busy' });
+  assert.deepEqual(await probe(paid), { passed: false, reason: 'busy' });
+  assert.deepEqual(paid.calls, ['open', 'tick l1 0', 'status']);
+  assert.equal(full, 1, 'the paid lease is not a full host');
 });
 
 test('a host error fails host_error; a door capital refusal is not the host failing', async () => {
@@ -443,6 +455,78 @@ test('a full host is asked for a lease once an hour, while its offer is read eve
     assert.equal(reg.get(full)!.state, 'hidden');
   } finally {
     stop();
+  }
+});
+
+/** A door with one host whose probe lease closes `busy` once its tick is paid. `rounds(n)` runs n more rounds. */
+function paidThenClosed(t: TestContext, reg: HostRegistry, hostId: string) {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let now = NOW;
+  const calls: string[] = [];
+  const logs: string[] = [];
+  const stop = startProbes({
+    registry: reg, perDay: 10, now: () => now, log: (m) => logs.push(m), sleep: async () => undefined,
+    depositFor: () => 100_000n, locked: () => 0n, probeMaxTick: DEFAULT_PROBE_MAX_TICK,
+    fetchOffer: async (url) => ({ ...OFFER, id: url }),
+    apiOf: () => {
+      const f = fakeHost({ closeWith: 'busy' });
+      const { open, tick } = f.api;
+      f.api.open = async (job) => (calls.push(`open ${hostId}`), open(job));
+      f.api.tick = async (leaseId, index) => (calls.push('tick'), tick(leaseId, index));
+      return f.api;
+    },
+  });
+  const settle = async (): Promise<void> => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
+  const rounds = async (n: number): Promise<void> => {
+    for (let i = 0; i < n; i++) {
+      now += PROBE_ROUND_MS;
+      t.mock.timers.tick(PROBE_ROUND_MS);
+      await settle();
+    }
+  };
+  return { calls, logs, stop, settle, rounds };
+}
+
+test('a listed host: a probe that was paid for and ends closed busy is a failed probe', async (t) => {
+  const reg = newRegistry();
+  const id = (reg.register('https://listed.example', 1) as { hostId: string }).hostId;
+  reg.probeResult(id, true, NOW - 2 * 86_400_000);
+  const d = paidThenClosed(t, reg, id);
+  try {
+    await d.settle();
+    assert.deepEqual(d.calls, [`open ${id}`, 'tick']);
+    assert.equal(reg.get(id)!.state, 'hidden');
+    assert.equal(reg.get(id)!.probes.failed, 1);
+    assert.equal(reg.get(id)!.probes.lastAt, NOW);
+    assert.ok(d.logs.some((l) => l.endsWith('failed, busy')));
+    await d.rounds(2);
+    assert.equal(d.calls.length, 2, 'nothing opened or paid before the retry is due');
+    // The one quick retry of any first failed probe, then nothing for a day.
+    await d.rounds(1);
+    assert.equal(d.calls.length, 4);
+    assert.equal(reg.get(id)!.probes.failed, 2);
+    await d.rounds(12);
+    assert.equal(d.calls.length, 4);
+  } finally {
+    d.stop();
+  }
+});
+
+test('a hidden host: a probe that was paid for and ends closed busy is a failed probe', async (t) => {
+  const reg = newRegistry();
+  const id = (reg.register('https://hidden.example', 1) as { hostId: string }).hostId;
+  reg.probeResult(id, false, NOW - 2 * 86_400_000);
+  const d = paidThenClosed(t, reg, id);
+  try {
+    await d.settle();
+    assert.deepEqual(d.calls, [`open ${id}`, 'tick']);
+    assert.equal(reg.get(id)!.state, 'hidden');
+    assert.equal(reg.get(id)!.probes.failed, 2);
+    assert.equal(reg.get(id)!.probes.lastAt, NOW);
+    await d.rounds(12);
+    assert.equal(d.calls.length, 2, 'nothing opened or paid again inside the day');
+  } finally {
+    d.stop();
   }
 });
 
