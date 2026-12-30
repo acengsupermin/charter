@@ -21,8 +21,9 @@ export type OfferRefusal = `status_${number}` | 'pay_to' | 'unparseable' | 'url_
  * A host's offer from `GET {url}/v1/offer`, where `url` is the host's normalized URL, or why it is refused: a
  * non-200 answer, a payTo that is not an address, one that does not parse, one that names another host (its
  * `url` or `hostId`), one that prices an open or a status read (the door pays ticks only), one whose tick
- * is not one hour (the door prices a tick as an hour everywhere, so a shorter tick is not a cheaper hour), or one that
- * promises a home (a `home` block) while listing no home image to run it on.
+ * is not one hour (the door prices a tick as an hour everywhere, so a shorter tick is not a cheaper hour), or one whose
+ * home promise and home image disagree: a `home` block with no home image to run it on, or a home image listed
+ * with no `home` block (no slots, disk or retention) behind it.
  * Throws when the fetch does.
  */
 export async function checkHostOffer(url: string, f: typeof fetch): Promise<Offer | { refused: OfferRefusal }> {
@@ -48,9 +49,12 @@ export async function checkHostOffer(url: string, f: typeof fetch): Promise<Offe
   if (o.statusPrice !== 0n) return { refused: 'status_price' };
   if (o.intervalSeconds !== LISTED_INTERVAL_SECONDS) return { refused: 'interval' };
   if (o.firstTickGraceSeconds > LISTED_MAX_FIRST_TICK_GRACE_SECONDS) return { refused: 'first_tick_grace' };
-  // A home block is a promise of a durable home: with no home image listed, no home lease can ever open
-  // on this offer, yet the door would list it as offering homes (slots, disk, retention) to renters.
-  if (o.home && !o.images.some((i) => HOME_IMAGES.includes(i))) return { refused: 'home_image' };
+  // A home block and a home image are one promise: the block advertises slots, disk and retention, the image
+  // is what a home lease runs. Either alone advertises a home no lease can open (a host's own config refuses
+  // a home image with CHARTER_MAX_HOMES 0, and sets the block whenever homes are allowed), so refuse both.
+  // A block with slots <= 0 never reaches here: offerFromJson takes only a positive slot count, so such an
+  // offer is already refused 'unparseable' above.
+  if (!!o.home !== o.images.some((i) => HOME_IMAGES.includes(i))) return { refused: 'home_image' };
   return o;
 }
 

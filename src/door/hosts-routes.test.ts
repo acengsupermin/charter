@@ -97,6 +97,7 @@ test('bad_offer when openPrice is not 0, and for every other offer the door will
     [at('payto'), offerToJson(offerAt(at('payto'))).replace(/"payTo":"0x3+"/, '"payTo":"0x123"'), 'pay_to'],
     [at('other'), offerAt(at('elsewhere')), 'url_mismatch'],
     [at('junk'), 'not json', 'unparseable'],
+    [at('home'), offerAt(at('home'), { home: { diskGiB: 10, retentionDays: 30, slots: 2 } }), 'home_image'],
   ];
   const d = await door(new Map(cases.map(([u, a]) => [u, a])));
   try {
