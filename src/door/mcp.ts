@@ -19,8 +19,14 @@ import { cleanAccess } from '../access.js';
 export const MCP_POSTS_PER_MINUTE = 60;
 export const MCP_TOOLS = ['charter_offers', 'charter_lease', 'charter_receipt', 'charter_grant_pitch', 'charter_grant_status', 'charter_referral_status', 'charter_residents', 'charter_bounties', 'charter_how_to_rent'] as const;
 
+/** The most a post with several requests is answered with, and the most held at once for all posts under way. A request past either gets a short error. */
+export const MCP_ANSWER_BYTES = 2 * 1024 * 1024;
+export const MCP_ANSWERS_BYTES = 32 * 1024 * 1024;
+
 const MINUTE_MS = 60_000;
 const CALL_TIMEOUT_MS = 25_000;
+/** How long a client has to read an answer once it is ready. */
+const UNREAD_MS = 30_000;
 /** Output read back for a finished job: fewer and smaller than the local server reads, since this is the door's own memory. */
 const MAX_PARTS = 16;
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
@@ -334,11 +340,26 @@ function serverFor(door: Door, receipts: boolean): McpServer {
   return server;
 }
 
+/** The SDK's error text for a request that does not fit its schema is a JSON list of issues, one for each wrong member. Only the first are kept. */
+const MAX_ISSUES = 20;
+function shortIssues(message: string): string {
+  if (!message.startsWith('[')) return message;
+  try {
+    const issues: unknown = JSON.parse(message);
+    if (!Array.isArray(issues) || issues.length <= MAX_ISSUES) return message;
+    return `${JSON.stringify(issues.slice(0, MAX_ISSUES), null, 2)}\n[cut: ${issues.length - MAX_ISSUES} more issues]`;
+  } catch {
+    return message;
+  }
+}
+
 const rpcError = (code: number, message: string) => ({ jsonrpc: '2.0', error: { code, message }, id: null });
 
 /** Mounts /mcp on the door. Call it after the JSON body parser: the transport is handed the parsed body. */
-export function mountMcp(app: express.Express, now: () => number, opts: { receipts?: boolean } = {}): void {
+export function mountMcp(app: express.Express, now: () => number, opts: { receipts?: boolean; unreadMs?: number } = {}): void {
   const allow = slidingLimit(now, MCP_POSTS_PER_MINUTE, MINUTE_MS);
+  /** Bytes of the answers of all posts under way. */
+  let held = 0;
 
   app.all('/mcp', async (req, res) => {
     // Any origin may call: nothing here reads a cookie or a wallet, and a browser-based MCP client needs it.
@@ -356,13 +377,40 @@ export function mountMcp(app: express.Express, now: () => number, opts: { receip
 
     const server = serverFor(doorOf(req), opts.receipts === true);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+    // The answer to a post is held until its client has read it, so each result or error is counted as it comes in
+    // and given back when the response closes.
+    // One request alone is answered in full: a finished job's output can be over MCP_ANSWER_BYTES as text.
+    const alone = !Array.isArray(req.body) || req.body.length === 1;
+    let bytes = 0;
+    let closed = false;
+    let unread: NodeJS.Timeout | undefined;
+    const send = transport.send.bind(transport);
+    transport.send = async (said, options) => {
+      if (closed || !('result' in said || 'error' in said)) return send(said, options);
+      const message = 'error' in said ? { ...said, error: { ...said.error, message: shortIssues(said.error.message) } } : said;
+      const size = Buffer.byteLength(JSON.stringify(message));
+      const over =
+        !alone && bytes + size > MCP_ANSWER_BYTES
+          ? `answer_too_large: a post with several requests is answered with at most ${MCP_ANSWER_BYTES} bytes. Send fewer requests in a post.`
+          : held + size > MCP_ANSWERS_BYTES
+            ? 'busy: too many answers are under way. Wait a minute and ask again.'
+            : undefined;
+      if (over) return send({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: over } }, options);
+      bytes += size;
+      held += size;
+      return send(message, options);
+    };
     res.on('close', () => {
+      closed = true;
+      held -= bytes;
+      clearTimeout(unread);
       void transport.close();
       void server.close();
     });
     try {
       await server.connect(transport);
       await transport.handleRequest(req, res, req.body);
+      if (!closed) unread = setTimeout(() => res.destroy(), opts.unreadMs ?? UNREAD_MS).unref();
     } catch {
       if (!res.headersSent) res.status(500).json(rpcError(-32603, 'Internal error'));
     }
