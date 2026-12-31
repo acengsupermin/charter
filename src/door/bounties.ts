@@ -54,8 +54,8 @@ export const BOUNTIES: readonly Bounty[] = [
     summary:
       'Start from https://charterhome.dev/llms.txt and nothing else. Open a home, run something in it, and write down every place you got stuck or guessed.',
     proof: ['leaseId', 'report'],
-    checks: 'The lease was opened after this bounty opened, from a wallet that is not Charter\'s. The report names the exact commands or requests that failed and what each answered. A list of general complaints is not paid. Four takers, each a different wallet.',
-    slots: 4,
+    checks: 'The lease was opened after this bounty opened, from a wallet that is not Charter\'s. The report names the exact commands or requests that failed and what each answered. A list of general complaints is not paid. Five takers, each a different wallet.',
+    slots: 5,
   },
   {
     id: 'watch-door',
@@ -64,7 +64,8 @@ export const BOUNTIES: readonly Bounty[] = [
     summary:
       'From a Charter home, check https://charterhome.dev/v1/door and https://charterhome.dev/v1/offers every 10 minutes for 7 days, and publish the log at the home\'s web address.',
     proof: ['leaseId', 'url'],
-    checks: 'The lease has 168 paid hours. The log is served from the home\'s own web address and has a line about every 10 minutes for those 7 days.',
+    checks: 'The lease has 168 paid hours. The log is served from the home\'s own web address and has a line about every 10 minutes for those 7 days. Two takers, each a different wallet.',
+    slots: 2,
   },
   {
     id: 'paid-inference',

@@ -257,9 +257,9 @@ test('a wake on a full host waits at the sleep rate, ahead of new renters, and t
   try {
     const a = h.home(1, 3);
     await h.sleep(a, { wakeAt: T0 + HOUR });
-    assert.equal(homesFree(h.store, 1, Infinity, h.clock.t), 0, 'the slot is held until the box is gone');
+    assert.equal(homesFree(h.store, 1, Infinity, Infinity, h.clock.t), 0, 'the slot is held until the box is gone');
     await h.pass();
-    assert.equal(homesFree(h.store, 1, Infinity, h.clock.t), 1, 'a sleeping home holds no slot');
+    assert.equal(homesFree(h.store, 1, Infinity, Infinity, h.clock.t), 1, 'a sleeping home holds no slot');
     const b = h.home(2, 2);
     h.clock.t = T0 + HOUR;
     await h.pass(2);
@@ -269,7 +269,7 @@ test('a wake on a full host waits at the sleep rate, ahead of new renters, and t
     h.boxes.delete(b);
     const open = await h.call('POST', '/v1/leases', { job: homeJob(keysOf(3)) });
     assert.equal(open.body.closedReason, 'busy', 'the waiting home goes first');
-    assert.equal(homesFree(h.store, 1, Infinity, h.clock.t), 0);
+    assert.equal(homesFree(h.store, 1, Infinity, Infinity, h.clock.t), 0);
     await h.pass();
     assert.equal(h.boxes.get(a), 'up');
   } finally {
@@ -352,7 +352,7 @@ test('docker trouble while falling asleep: the slot stays held and the stop is t
     h.clock.t += MIN;
     await h.pass();
     assert.equal(h.get(id).sleep!.phase, 'stopping');
-    assert.equal(homesFree(h.store, 1, Infinity, h.clock.t), 0);
+    assert.equal(homesFree(h.store, 1, Infinity, Infinity, h.clock.t), 0);
     h.loop().runner.stop = stop;
     h.loop().runner.alive = alive;
     h.clock.t += MIN;
@@ -459,6 +459,34 @@ test('a repeating schedule wakes, sleeps after its window, and wakes again; an e
     assert.equal(h.get(id).sleep!.wakeAt, T0 + 3 * HOUR);
   } finally {
     h.close();
+  }
+});
+
+test('a host that was down when an awake window ended bills the home asleep from its end, and closes nothing for it', async () => {
+  // One hour paid is judged as run out at the awake rate; ten hours are only billed wrong.
+  for (const hours of [1, 10]) for (const how of ['restart', 'pass'] as const) {
+    const h = await rig();
+    try {
+      const id = h.home(1, hours);
+      await h.sleep(id, { wakeAt: T0 + HOUR, everyMinutes: 1440, awakeMinutes: 12 });
+      await h.pass();
+      h.clock.t = T0 + HOUR;
+      await h.pass();
+      assert.equal(h.get(id).sleep!.phase, 'awake');
+      const end = T0 + HOUR + 12 * MIN;
+      assert.equal(h.get(id).sleep!.sleepAt, end);
+      h.clock.t = end + 3 * HOUR;
+      await h[how]();
+      // One hour asleep is 5 minutes, then 12 minutes awake.
+      assert.equal(h.get(id).paidThrough, end + 12 * (hours * HOUR - 17 * MIN), how);
+      assert.equal(h.get(id).state, 'running');
+      await h.pass(2);
+      assert.equal(h.get(id).sleep!.phase, 'asleep');
+      assert.equal(h.get(id).sleep!.wakeAt, T0 + 25 * HOUR);
+      assert.equal(h.boxes.has(id), false);
+    } finally {
+      h.close();
+    }
   }
 });
 

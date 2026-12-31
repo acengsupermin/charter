@@ -6,6 +6,8 @@ import type { GrantState } from '../door/grants.js';
 import type { Answer, DoorClient } from './door-client.js';
 import { UNREADABLE, type PitchIn, type Verdict } from './judge.js';
 import type { DoorPatch, FundGrant, FundState } from './state.js';
+import type { ServiceCore } from '../core/service.js';
+import { COMMITMENT, commitmentFields, commitmentHours, commitmentVerdict, DAY_CAP, dayCapFields, dayCapVerdict, type GrantAnswer } from './grant-rule.js';
 import { SLEEP_HOURS_PER_PAID_HOUR } from '../sleep.js';
 
 /** A grant is this many hours of a home. */
@@ -15,7 +17,7 @@ export const MAX_TICK_MICRO = 20_000n;
 /** After a refused open or tick, the grant is left alone this long. */
 export const BACKOFF_MS = 5 * 60_000;
 /** An approved grant that waited this long for a slot expires. */
-export const WAIT_MS = 14 * 86_400_000;
+export const WAIT_MS = 45 * 86_400_000;
 /** After hour 720 the lease is read this long, only to see whether the grantee renews. */
 export const WATCH_MS = 7 * 86_400_000;
 /** The longest the fund goes without reading a live lease. */
@@ -38,13 +40,7 @@ const short = (id: string): string => id.slice(0, 8);
 
 /** Balance covers (hours left on every live grant + 720 for a new one) x tick x 1.1. A count that is not a number is read as a full month. */
 export function commitmentOk(balance: bigint, live: { hoursLeft: number }[], tick: bigint): boolean {
-  if (tick <= 0n) return false;
-  let hours = BigInt(GRANT_HOURS);
-  for (const g of live) {
-    const h = Number.isFinite(g.hoursLeft) ? Math.min(GRANT_HOURS, Math.max(0, Math.ceil(g.hoursLeft))) : GRANT_HOURS;
-    hours += BigInt(h);
-  }
-  return balance * 10n >= hours * tick * 11n;
+  return commitmentVerdict(balance, commitmentHours(live), tick) === 'ok';
 }
 
 /**
@@ -52,8 +48,9 @@ export function commitmentOk(balance: bigint, live: { hoursLeft: number }[], tic
  * (`live` = 1, the grant's own spend today), so one grant ending never blocks another. No price: no spend.
  */
 export function dayCapOk(spentToday: bigint, live: number, tick: bigint, cost: bigint): boolean {
-  if (!Number.isSafeInteger(live) || live <= 0 || tick <= 0n || cost < 0n) return false;
-  return (spentToday + cost) * 2n <= BigInt(live) * 24n * tick * 3n;
+  // `live` is a JS number: one that is not a safe positive integer is no input, and is asked of nobody.
+  if (!Number.isSafeInteger(live) || live <= 0) return false;
+  return dayCapVerdict(spentToday, BigInt(live), tick, cost) === 'ok';
 }
 
 /**
@@ -194,8 +191,9 @@ function approvedAt(g: DoorGrant): number {
  */
 export function makeJudgeOne(d: {
   door: DoorClient;
-  judge: (p: PitchIn, ctx: { live: number; slots: number }) => Promise<Verdict>;
-  slots: () => Promise<number>;
+  judge: (p: PitchIn, ctx: { grantsLeft: number }) => Promise<Verdict>;
+  /** The number the public page shows (main.ts fundLeft). Unknown (undefined or a throw): the pitch waits, not counted against it. */
+  grantsLeft: () => Promise<number | undefined>;
   state?: FundState;
   save?: () => void;
   transient?: (e: unknown) => boolean;
@@ -225,10 +223,11 @@ export function makeJudgeOne(d: {
       verdict = unreadable;
     } else {
       const pitch: PitchIn = { name: p.name, ...(typeof p.link === 'string' ? { link: p.link } : {}), image: p.image, pitch: p.pitch };
-      const live = isCount(q.body.live) ? q.body.live : 0;
+      const grantsLeft = await d.grantsLeft();
+      if (grantsLeft === undefined) throw new Error(`grant ${id}: the grants left are unknown (no home offer the fund can pay); the pitch stays queued`);
       let v: Verdict;
       try {
-        v = await d.judge(pitch, { live, slots: await d.slots() });
+        v = await d.judge(pitch, { grantsLeft });
       } catch (e) {
         // The full id, so Drew can `stop` a pitch that keeps failing without being counted.
         if (!d.state || d.transient?.(e)) throw new Error(`grant ${id}: the judge call failed, not counted against the pitch, which stays queued: ${errText(e)}`);
@@ -266,6 +265,13 @@ export interface CycleDeps {
   minLeases?: number;
   /** Live grant homes one host may hold before new grants skip it. Default 2. */
   grantHomesPerHost?: number;
+  /**
+   * charter-core, asked kinds 5 and 6 as CHARTER_CORE_GRANT says (src/core/service.ts). Absent while it is off: the fund's
+   * own rules decide alone. In shadow they still decide. On, nothing is paid without its yes; with none the hold ends no
+   * grant (a lease that closes for want of a held tick is not counted against it), the problem is `core`, and the next
+   * cycle tries again.
+   */
+  core?: Pick<ServiceCore, 'ruled'>;
 }
 
 /** One pass. Never throws: every failure is a `problem` and the pass goes on with the next grant. */
@@ -355,6 +361,29 @@ class Pass {
       g.openUnknown === undefined &&
       g.fundTicks < GRANT_HOURS
     );
+  }
+
+  /** The fund's own answer to kind 5 or 6, asked of charter-core as CHARTER_CORE_GRANT says: true only when the fund may go on. */
+  private ruled(rule: typeof DAY_CAP, who: string, fields: bigint[], ours: GrantAnswer, why: string): Promise<boolean> {
+    return this.d.core ? this.d.core.ruled(rule, who, fields, ours, ours === 'ok', why) : Promise.resolve(ours === 'ok');
+  }
+
+  /** The fund's rule allowed, charter-core in charge did not: nothing is paid or ended, and the next cycle asks again. */
+  private coreHeld(grantId: string, what: string): void {
+    this.problem('core', `grant ${short(grantId)}: charter-core gave no yes to ${what}; nothing paid, nothing ended, tried again next cycle (docs/ops.md, "charter-core in charge")`);
+  }
+
+  /** No tick of this grant is held for charter-core any more: a later close of its lease is the grant's own (FundGrant.coreHeldAt). */
+  private holdOver(g: FundGrant): void {
+    delete g.coreHeldAt;
+    delete g.coreHeldTick;
+  }
+
+  /** Kind 5 for one grant: its own spend today, one live grant, and `tick` as the cost. */
+  private dayCap(g: FundGrant, tick: bigint, what: string): Promise<{ ours: GrantAnswer; yes: boolean }> {
+    const fields = dayCapFields(this.spent(g), 1n, tick, tick);
+    const ours = dayCapVerdict(...(fields as [bigint, bigint, bigint, bigint]));
+    return this.ruled(DAY_CAP, `grant ${short(g.grantId)}`, fields, ours, `charter-core gave no yes to the day cap of grant ${short(g.grantId)} for ${what}`).then((yes) => ({ ours, yes }));
   }
 
   private today(): string {
@@ -552,6 +581,7 @@ class Pass {
     g.leaseTicks = (g.leaseTicks ?? 0) + 1;
     g.lastPaidAt = this.t;
     delete g.backoffUntil;
+    this.holdOver(g);
     this.addSpend(g, price);
     const patch: DoorPatch = { ...extra, paidHours: g.fundTicks };
     if (g.fundTicks >= GRANT_HOURS) {
@@ -578,7 +608,10 @@ class Pass {
   /** `POST /v1/rent` for `g`'s home on `offer`. Answers the door's answer, or the error a request threw. */
   private async rent(g: FundGrant, offer: Offer, home: { sshKeys: string[]; image: string }): Promise<Answer | Error> {
     try {
-      return await this.d.door.pay('/v1/rent', { offerId: offer.offerId, home: { sshKeys: home.sshKeys, image: home.image } });
+      // Capped at the checked offer's tick: the door prices the rent from its offers as they stand
+      // when the call lands (for a home, the holder's offer), so a price above the checked one signs
+      // nothing and answers as the 402 the re-open already waits on.
+      return await this.d.door.pay('/v1/rent', { offerId: offer.offerId, home: { sshKeys: home.sshKeys, image: home.image } }, offer.tick);
     } catch (e) {
       return e instanceof Error ? e : new Error(String(e));
     }
@@ -627,11 +660,17 @@ class Pass {
     const bal = await this.balance();
     if (bal === undefined) return;
     const live = this.live();
-    if (!commitmentOk(bal, live.map((g) => ({ hoursLeft: GRANT_HOURS - g.fundTicks })), offer.tick)) {
+    const hours = commitmentHours(live.map((g) => ({ hoursLeft: GRANT_HOURS - g.fundTicks })));
+    const committed = commitmentVerdict(bal, hours, offer.tick);
+    const covered = await this.ruled(COMMITMENT, `grant ${short(w.grantId)}`, commitmentFields(bal, hours, offer.tick), committed, `charter-core gave no yes to the balance covering grant ${short(w.grantId)}`);
+    if (committed !== 'ok') {
       return this.problem('commitment', `the balance (${bal} micro-USDC) cannot cover grant ${short(w.grantId)} on top of ${live.length} live; it waits`);
     }
-    if (rec0 && !dayCapOk(this.spent(rec0), 1, offer.tick, offer.tick)) {
-      return this.problem('daycap', `the day cap leaves no room to open grant ${short(w.grantId)} today`);
+    if (!covered) return this.coreHeld(w.grantId, 'the balance covering it; not opened');
+    if (rec0) {
+      const cap = await this.dayCap(rec0, offer.tick, 'its open');
+      if (cap.ours !== 'ok') return this.problem('daycap', `the day cap leaves no room to open grant ${short(w.grantId)} today`);
+      if (!cap.yes) return this.coreHeld(w.grantId, 'its day cap; not opened');
     }
 
     const g = rec0 ?? this.record(w.grantId);
@@ -721,9 +760,16 @@ class Pass {
       await this.change(g, { renewedByGrantee: true });
     }
 
+    // The host has counted the held tick, and the fund did not pay it: the grantee did.
+    if (g.coreHeldTick !== undefined && paid > g.coreHeldTick) {
+      this.holdOver(g);
+      this.d.save();
+    }
+
     if (lease.state === 'closed' || lease.state === 'done') {
       // A re-open whose answer was lost is tried again on its offer; otherwise the second close ends it.
-      if (g.reopened && g.opening === undefined) return this.end(g, 'ended_early');
+      // A close after a tick held for charter-core is the fund's own doing: never the grant's second close.
+      if (g.reopened && g.opening === undefined && g.coreHeldAt === undefined) return this.end(g, 'ended_early');
       return this.reopen(g, r.body.offer);
     }
     if (r.body.stopped === true) {
@@ -740,9 +786,22 @@ class Pass {
       this.d.save();
       return;
     }
-    if (!dayCapOk(this.spent(g), 1, offer.tick, offer.tick)) {
+    const cap = await this.dayCap(g, offer.tick, `tick ${paid}`);
+    // The lease is open and its tick is decided without a hold (a yes, the setting off again, or the fund's own refusal).
+    if (g.coreHeldAt !== undefined && (cap.yes || cap.ours !== 'ok')) {
+      this.holdOver(g);
+      this.d.save();
+    }
+    if (cap.ours !== 'ok') {
       g.nextReadAt = this.t + BACKOFF_MS;
       return this.problem('daycap', `grant ${short(g.grantId)}: its day cap is reached; tick ${paid} not paid`);
+    }
+    if (!cap.yes) {
+      // Saved: if the lease closes for want of this tick, that close is not counted against the grant (FundGrant.coreHeldAt).
+      g.coreHeldAt = this.t;
+      g.coreHeldTick = paid;
+      this.d.save();
+      return this.coreHeld(g.grantId, `its day cap; tick ${paid} not paid`);
     }
     await this.payTick(g, leaseId, paid, offer);
   }
@@ -754,7 +813,7 @@ class Pass {
     this.d.save();
     let a: Answer;
     try {
-      a = await this.d.door.pay(`/v1/leases/${leaseId}/ticks`, { index });
+      a = await this.d.door.pay(`/v1/leases/${leaseId}/ticks`, { index }, offer.tick);
     } catch (e) {
       this.backOff(g);
       return this.problem('tick', `grant ${short(g.grantId)} tick ${index}: no answer (${errText(e)}); the host's count decides at the next read, in 5 minutes`);
@@ -836,13 +895,16 @@ class Pass {
             : `grant ${short(g.grantId)}: its lease closed and ${full ? NO_ROOM_HOST : NO_PROVEN_HOST}`,
       );
     }
-    if (!dayCapOk(this.spent(g), 1, offer.tick, offer.tick)) {
+    const cap = await this.dayCap(g, offer.tick, 'its re-open');
+    if (cap.ours !== 'ok') {
       g.nextReadAt = this.t + BACKOFF_MS;
       return this.problem('daycap', `grant ${short(g.grantId)}: its day cap leaves no room to re-open today`);
     }
+    if (!cap.yes) return this.coreHeld(g.grantId, 'its day cap; not re-opened');
     // Saved before the request: a crash or a lost answer can never lead to a re-open somewhere else.
     const wasReopened = g.reopened;
-    g.reopened = true;
+    // After a tick held for charter-core the close was the fund's doing: this re-open is not the grant's one.
+    g.reopened = g.coreHeldAt === undefined ? true : wasReopened;
     g.opening = { offerId: offer.offerId, at: pinned?.at ?? this.t };
     this.d.save();
     const a = await this.rent(g, offer, home);

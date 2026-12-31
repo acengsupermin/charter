@@ -62,6 +62,23 @@ test('checkHostOffer refuses an offer whose firstTickGraceSeconds exceeds 90 s',
   }
 });
 
+test('checkHostOffer takes an id of 128 bytes and 16 images of 128 bytes each, and refuses more', async () => {
+  const check = (over: Partial<Offer>) => checkHostOffer(URL_A, answer(offerToJson(offerOf(URL_A, over))));
+  const most = { id: 'i'.repeat(128), images: Array.from({ length: 16 }, () => 'm'.repeat(128)) };
+  assert.deepEqual(await check(most), offerOf(URL_A, most));
+  assert.deepEqual(await check({ id: 'i'.repeat(129) }), { refused: 'id' });
+  assert.deepEqual(await check({ id: '\u00e9'.repeat(65) }), { refused: 'id' }, 'bytes, not characters');
+  assert.deepEqual(await check({ images: Array.from({ length: 17 }, () => 'm') }), { refused: 'images' });
+  assert.deepEqual(await check({ images: ['charter-job-python', 'm'.repeat(129)] }), { refused: 'images' });
+  assert.deepEqual(await check({ images: ['\u00e9'.repeat(65)] }), { refused: 'images' }, 'bytes, not characters');
+});
+
+test('checkHostOffer refuses a tick price of more than 18 digits', async () => {
+  const check = (tickPrice: bigint) => checkHostOffer(URL_A, answer(offerToJson(offerOf(URL_A, { tickPrice }))));
+  assert.deepEqual(await check(10n ** 18n - 1n), offerOf(URL_A, { tickPrice: 10n ** 18n - 1n }));
+  assert.deepEqual(await check(10n ** 18n), { refused: 'tick_price' });
+});
+
 /** A `home` block promises a durable home; without a home image no home lease can open on the offer. */
 test('checkHostOffer refuses a home block with no home image listed', async () => {
   const home = { diskGiB: 10, retentionDays: 30, slots: 2 };

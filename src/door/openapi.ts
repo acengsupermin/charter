@@ -11,6 +11,7 @@ const SLEEP_GUIDANCE =
 const guidance = (sleep: boolean): string => [
   'Rent a sandboxed machine by the hour with a wallet and no account. Read GET /v1/offers (free) for prices and images.',
   'POST /v1/rent with a job (python: { script } with NumPy and no network; urls: up to five pages fetched in a headless browser) or a home ({ home: { sshKeys } }: a box with its own disk (home.diskGiB) kept up to 7 days after it lapses (home.retentionDays, home.shortRetentionDays), plain SSH in with ssh -p <port> tenant@<host> from access.ssh (also root on a host whose offer says home.root); image charter-hermes for Hermes Agent preinstalled). On a host whose offer says home.http a home has a public https address, access.http.url, for what listens on its port 8080; with home.staticWeb it also serves the files in /home/tenant/charter-public. offerId is optional: left out, the door picks by host record, then price. Homes are limited (home.slots in the offer); a full host answers busy.',
+  'Rattle, a research-preview language with proofs: on an offer whose rattle list has "prove", rattle: { files: { "src/main.rt": ... } } builds, proves and runs one crate, and home.image charter-rattle-home is a home with the toolchain installed. Such a host can cost far more an hour: read tickPrice first.',
   'Hosts are run by independent operators, not vetted by Charter; an operator can see what runs on its machine. Each offer carries the host\'s record (probes passed, leases finished, success rate).',
   'It answers 402 with the price of one interval (hosts set their own; one interval is an hour), exact first (no deposit) or batch-settlement, USDC on Base. Pay it and the lease opens with its first interval paid.',
   'Keep it running: POST /v1/leases/{leaseId}/ticks with { "index": n } from 1, in order, paid the same way, before paidThrough runs out. Stop by not paying.',
@@ -161,7 +162,7 @@ export function openApiDoc(prices: Micro[], max: Micro, usd: (m: Micro) => strin
     info: {
       title: 'Charter',
       version: '1.0.0',
-      description: 'Sandboxed compute by the hour, paid per interval in USDC on Base over x402. No account, only a wallet.',
+      description: 'Sandboxed compute by the hour, paid per interval in USDC on Base over x402. No account, only a wallet. On hosts that offer it, Rattle jobs and homes with the Rattle toolchain installed.',
       'x-guidance': guidance(sleep),
       contact: { name: 'Charter', url: CONTACT_URL, ...(contactEmail ? { email: contactEmail } : {}) },
     },
@@ -285,8 +286,9 @@ export function openApiDoc(prices: Micro[], max: Micro, usd: (m: Micro) => strin
           },
           responses: {
             '202': json({ type: 'object', properties: { hostId: { type: 'string' }, state: { type: 'string' } }, required: ['hostId', 'state'] }, 'Registered; listed once a probe passes.'),
-            '400': error('bad_url, or bad_offer with a reason: open and status reads must be free, the tick at most the door\'s maximum, payTo an address, url the registered one.'),
+            '400': error('bad_url, or bad_offer with a reason: open and status reads must be free, the tick at most the door\'s maximum, payTo an address, url the registered one, id at most 128 bytes, images at most 16 of at most 128 bytes each.'),
             '429': error('rate_limited: 10 registrations an hour per IP, 1 per URL.'),
+            '503': error('capacity: 300 hosts wait for their first probe already. A host the door knows can still register.'),
           },
         },
       },
@@ -333,7 +335,7 @@ export function openApiDoc(prices: Micro[], max: Micro, usd: (m: Micro) => strin
             '400': error('The body is not a valid pitch.'),
             '409': error('already_granted: this home already has a grant.'),
             '429': error('rate_limited'),
-            '503': error('fund_closed: the fund is not taking pitches, or full: its queue is full.'),
+            '503': error('fund_closed: the fund is not taking pitches, or full: its queue or the door\'s log of grants is full; try again later.'),
           },
         },
         get: {
@@ -625,6 +627,7 @@ export function openApiDoc(prices: Micro[], max: Micro, usd: (m: Micro) => strin
             '404': error('no_home: the home has not paid its first hour yet.'),
             '409': error('already_live: this home already has an approved allowance. A waiting one does not block a fresh link.'),
             '429': error('rate_limited'),
+            '503': error('full: the door takes no new allowance requests for now; try again later. An allowance that already exists is not affected.'),
           },
         },
       },
