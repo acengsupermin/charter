@@ -262,6 +262,7 @@ async function main(): Promise<void> {
   // The refund idle window follows the longest interval of any lease this door has opened (two hours on an hourly offer).
   startClaims(claims, { log: (m) => console.log(m), idleMs: () => idleMsFor(facts.intervals()) });
   const stopProbes = startProbes({
+    hasDealings: async (id) => lastLeaseAt(id) !== undefined || paying.capital.hostIds().includes(id) || (await payer.knownChannels?.(id))?.length !== 0,
     registry, apiOf, fetchOffer, depositFor, locked, probeMaxTick: funding.probeMaxTick, largeHosts, perDay: funding.probesPerDay,
     now: Date.now, log: (m) => console.log(`charter-door: ${m}`),
   });
