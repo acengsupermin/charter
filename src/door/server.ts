@@ -743,6 +743,7 @@ export function doorApp(deps: DoorDeps): express.Express {
           && existing.tickMicro === tickMicro.toString() && deps.allowances.tokenOk(existing.allowanceId, cached!.ownerToken)
           ? { a: existing, ownerToken: cached!.ownerToken }
           : undefined;
+        // Made even while the store is full: only a grant the fund has paid 672 hours of gets here, and its link is reused.
         const ownerToken = reuse?.ownerToken ?? randomBytes(32).toString('hex');
         const a = reuse?.a ?? deps.allowances.add({ sshKeys: g.sshKeys, image: g.image, tickMicro }, ownerToken);
         keepHomeLinks.set(g.grantId, { allowanceId: a.allowanceId, ownerToken });
@@ -849,6 +850,7 @@ export function doorApp(deps: DoorDeps): express.Express {
       // one, so it must not block the owner (or a lost first response) from getting a usable link.
       // Only an approved-or-later allowance refuses, and never by naming it.
       if (allowances.claimedForHome(homeId)) return void res.status(409).json({ error: 'already_live' });
+      if (allowances.isFull()) return void res.status(503).json({ error: 'full' });
       const token = randomBytes(32).toString('hex');
       const a = allowances.add({ sshKeys: v.sshKeys, image: v.image, tickMicro: priceOf(own.leaseId)! }, token);
       res.status(201).json({ allowanceId: a.allowanceId, ownerToken: token, approveUrl: `${pageUrl}?id=${a.allowanceId}`, state: a.state, next: `/v1/allowances/${a.allowanceId}` });
