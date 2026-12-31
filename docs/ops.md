@@ -694,11 +694,15 @@ What happens next, and where to look:
   and when its free home slots change. The door fetches `GET <url>/v1/offer` (refusing a URL that resolves
   to a loopback, private or the door's own address) and answers `202 { "state": "probing" }`. The host logs only
   a refusal (`register with <door> answered <status>`, then a retry; `400 bad_url` or `bad_offer` names the
-  problem).
+  problem). An offer's `id` has at most 128 bytes, and its `images` are at most 16 names of at most 128 bytes
+  each. While 300 hosts wait for their first probe, one that the door does not know gets `503 capacity`. A host
+  that was never probed and that the door has not heard from for 30 days is forgotten, and may register again.
 - **Probe.** The door opens a `charter-job-python` lease whose script hashes a nonce, deposits the probe
   channel (0.10 USDC) if there is none, pays tick 0, and passes the host when the output carries the hash
   within one interval. At most one probe per host per day; first probes are limited per day across all
-  hosts, so a new host may wait a day. A probe tick above 0.02 USDC fails (`price_too_high`).
+  hosts, oldest registration first, so a new host may wait a day or more. A host that the door has no capital
+  for now leaves its place to the next. A new host whose probe ends for want of door capital after the lease was
+  opened is probed again a day later. A probe tick above 0.02 USDC fails (`price_too_high`).
 - **Listed.** `GET <door>/v1/hosts` shows the state (`probing`, `listed`, `hidden`, `dropped`) and the
   record. Listed hosts are re-probed daily. Two host-side lease failures in a row (`boot_failed`, refused,
   unreachable) or a failed probe hide the host until a probe passes; three failed probes in a row drop it,

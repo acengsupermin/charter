@@ -135,7 +135,7 @@ holds none, which asks it over a Unix socket. It reads these settings of the tab
 | --- | --- | --- | --- |
 | `CHARTER_KEYS_SOCKET` | no | `/run/charter-keys/keys.sock` | The Unix socket it answers on, made with mode 600: the door has to run as the same user. |
 
-Fixed, not configurable: 10 host registrations (`POST /v1/hosts`) an hour per IP and 1 per host URL; 10 opens an hour per IP and 30 across all IPs; 120 GETs a minute per IP on
+Fixed, not configurable: 10 host registrations (`POST /v1/hosts`) an hour per IP and 1 per host URL; 300 hosts that wait for their first probe, past which a new one is answered 503 `capacity`; 10 opens an hour per IP and 30 across all IPs; 120 GETs a minute per IP on
 `/v1/leases/*`; 30 tick POSTs a minute per IP; at most 500000 micro-USDC a UTC day of door spend no
 renter paid for (opens, free reads, the status read before each tick, losses a renter's payment caused), past which opens,
 ticks and uncached reads answer 503 `capacity` (opens and status reads are free at the host, so in practice this counts losses). A tick a host

@@ -9,7 +9,7 @@ import { HOURLY } from '../tenant/test-host.js';
 import type { Offer } from '../types.js';
 import { LARGE_MAX_TICK } from './config.js';
 import { fetchHostOffer, listedOffers } from './host-offers.js';
-import { HOSTS_FILE, HostRegistry, hostIdOf } from './hosts.js';
+import { HOSTS_FILE, HostRegistry, hostIdOf, MAX_WAITING_HOSTS } from './hosts.js';
 import { DoorLedger } from './ledger.js';
 import { SafeFetchError } from './safe-fetch.js';
 import { doorApp, MAX_TICK_PRICE } from './server.js';
@@ -96,6 +96,8 @@ test('bad_offer when openPrice is not 0, and for every other offer the door will
     [at('tick'), offerAt(at('tick'), { tickPrice: MAX_TICK_PRICE + 1n }), 'tick_price'],
     [at('payto'), offerToJson(offerAt(at('payto'))).replace(/"payTo":"0x3+"/, '"payTo":"0x123"'), 'pay_to'],
     [at('other'), offerAt(at('elsewhere')), 'url_mismatch'],
+    [at('id'), offerAt(at('id'), { id: 'i'.repeat(129) }), 'id'],
+    [at('images'), offerAt(at('images'), { images: Array.from({ length: 17 }, () => 'm') }), 'images'],
     [at('junk'), 'not json', 'unparseable'],
   ];
   const d = await door(new Map(cases.map(([u, a]) => [u, a])));
@@ -147,6 +149,22 @@ test('429 past 10 registrations an hour from one IP', async () => {
     assert.deepEqual(await d.register(urls[10]), { status: 429, body: { error: 'rate_limited' } });
     d.clock.t += HOUR;
     assert.equal((await d.register(urls[10])).status, 202);
+  } finally {
+    d.close();
+  }
+});
+
+test('503 capacity for a new host while MAX_WAITING_HOSTS wait for a first probe; a known one registers', async () => {
+  const [known, fresh] = ['https://w0.example', 'https://new.example'];
+  const d = await door(new Map([[known, offerAt(known)], [fresh, offerAt(fresh)]]));
+  try {
+    for (let i = 0; i < MAX_WAITING_HOSTS; i++) d.registry.register(`https://w${i}.example`, d.clock.t);
+    assert.deepEqual(await d.register(fresh), { status: 503, body: { error: 'capacity' } });
+    assert.equal(d.registry.get(hostIdOf(fresh)), undefined);
+    assert.deepEqual(await d.register(known), { status: 202, body: { hostId: hostIdOf(known), state: 'probing' } });
+    d.registry.probeResult(hostIdOf(known), true, d.clock.t);
+    d.clock.t += HOUR;
+    assert.equal((await d.register(fresh)).status, 202, 'once one of them was probed');
   } finally {
     d.close();
   }
