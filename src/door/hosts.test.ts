@@ -181,6 +181,40 @@ test('dueProbes: first probes oldest registration first, at most perDay a day', 
   assert.deepEqual(reg.dueProbes(T0 + 10, 5, 2), []);
 });
 
+test('dueProbes: a host that was probed goes behind those who waited since before', () => {
+  const { reg } = registry();
+  const back = add(reg, 'back', T0);
+  for (let i = 0; i < 3; i++) reg.probeResult(back, false, T0 + 10 * DAY + i);
+  reg.register('https://back.example', T0 + 10 * DAY + 3);
+  const early = add(reg, 'early', T0 + 9 * DAY);
+  const late = add(reg, 'late', T0 + 11 * DAY);
+  const unfunded = add(reg, 'unfunded', T0 + DAY);
+  reg.probeWithoutResult(unfunded, T0 + 12 * DAY);
+  assert.deepEqual(reg.dueProbes(T0 + 20 * DAY, 0, 10), [early, back, late, unfunded]);
+});
+
+test('20 hosts that come back after each drop and 50 new ones, with 10 more each day, all get their turn', () => {
+  const { reg } = registry();
+  const probes = new Map<string, number>();
+  const back = Array.from({ length: 20 }, (_, i) => add(reg, `back${i}`, T0 - 40 * DAY));
+  for (const id of back) for (let i = 0; i < 3; i++) reg.probeResult(id, false, T0 - 2 * DAY + i);
+  const fresh = Array.from({ length: 50 }, (_, i) => add(reg, `new${i}`, T0 - DAY + i));
+  for (let day = 0; day < 20; day++) {
+    const now = T0 + day * DAY;
+    // Whoever was dropped registers again at once.
+    for (let i = 0; i < 20; i++) reg.register(`https://back${i}.example`, now);
+    const line = reg.dueProbes(now, 0, 10).filter((id) => reg.get(id)!.state === 'probing');
+    assert.equal(line.length, 10);
+    for (const id of line) {
+      probes.set(id, (probes.get(id) ?? 0) + 1);
+      reg.probeResult(id, false, now);
+    }
+    if (day === 6) for (const id of fresh) assert.equal(probes.get(id), 1, 'every one of the 50 within a week');
+    for (let i = 0; i < 10; i++) add(reg, `later${day}-${i}`, now + 1);
+  }
+  for (const id of back) assert.ok(probes.get(id)! >= 2, 'and those that came back get another, though new ones keep coming');
+});
+
 test('dueProbes never probes one host twice inside 24 h, and re-probes listed and hidden hosts daily', () => {
   const { reg } = registry();
   const listed = add(reg, 'listed');

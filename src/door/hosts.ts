@@ -119,6 +119,11 @@ function isWaiting(r: HostRecord): boolean {
   return r.state === 'probing' && r.probes.lastAt === undefined;
 }
 
+/** Epoch ms since when a `probing` host stands in the line of first probes: each probe puts it at the end. */
+function inLineSince(r: HostRecord): number {
+  return Math.max(r.registeredAt, r.probes.lastAt ?? 0);
+}
+
 /** finished / (finished + host failures); 1 for a host with neither. */
 export function successRate(r: HostRecord): number {
   const n = r.leases.finished + r.leases.hostFailed;
@@ -401,8 +406,8 @@ export class HostRegistry {
   /**
    * Host ids to probe now, in order. No host is probed twice inside PROBE_EVERY_MS, except the one quick retry
    * (PROBE_RETRY_MS) after a first failed probe. Listed and hidden hosts
-   * come due daily, the longest unprobed first. First probes (`probing`) follow, oldest registration first,
-   * at most `perDay` a UTC day: the rest wait.
+   * come due daily, the longest unprobed first. First probes (`probing`) follow, the longest in line first:
+   * since its registration, or since its last probe when that is later. At most `perDay` a UTC day: the rest wait.
    */
   dueProbes(now: number, firstProbesToday: number, perDay: number): string[] {
     this.refreshDrops();
@@ -414,7 +419,7 @@ export class HostRegistry {
       .sort((a, b) => (a.probes.lastAt ?? 0) - (b.probes.lastAt ?? 0) || cmp(a.hostId, b.hostId));
     const first = hosts
       .filter((r) => r.state === 'probing')
-      .sort((a, b) => a.registeredAt - b.registeredAt || cmp(a.hostId, b.hostId))
+      .sort((a, b) => inLineSince(a) - inLineSince(b) || cmp(a.hostId, b.hostId))
       .slice(0, Math.max(0, perDay - firstProbesToday));
     return [...again, ...first].map((r) => r.hostId);
   }
