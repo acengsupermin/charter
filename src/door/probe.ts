@@ -82,7 +82,7 @@ export async function probeHost(
  * probe's place goes to the next new host. A host whose
  * channel already holds funds needs no deposit and is never skipped for capital. Otherwise it fetches the host's offer afresh
  * (a bad one fails the probe), then runs probeHost and records the result. A probe the door's capital still
- * refuses mid-way is logged and has no result: a new host has had its first probe with it and waits its day, a
+ * refuses mid-way, or whose voucher the door could not check, is logged and has no result: a new host has had its first probe with it and waits its day, a
  * listed or hidden one stays due. A listed or hidden host that answers the open `busy` (full with
  * renters' leases) records nothing: it stays due, its offer
  * is read each round, and it is asked for a lease again after PROBE_BUSY_MS (kept in memory only). A host still `probing` serves only the door and
@@ -152,7 +152,7 @@ export function startProbes(d: {
       d.log(`probe ${r.url}: ${res.passed ? 'passed' : `failed, ${res.reason}`}`);
     } catch (e) {
       countFirst();
-      if (e instanceof CapitalCapError || e instanceof DepositPendingError) d.registry.probeUnfunded(hostId, d.now());
+      if (e instanceof CapitalCapError || e instanceof DepositPendingError || e instanceof NotCheckedError) d.registry.probeWithoutResult(hostId, d.now());
       d.log(`probe ${r.url}: ${e instanceof NotCheckedError ? 'no result' : 'waits for door capital'}, ${(e as Error).message}`);
     }
   };

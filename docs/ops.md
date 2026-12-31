@@ -701,8 +701,8 @@ What happens next, and where to look:
   channel (0.10 USDC) if there is none, pays tick 0, and passes the host when the output carries the hash
   within one interval. At most one probe per host per day; first probes are limited per day across all
   hosts, oldest registration first, so a new host may wait a day or more. A host that the door has no capital
-  for now leaves its place to the next. A new host whose probe ends for want of door capital after the lease was
-  opened is probed again a day later. A probe tick above 0.02 USDC fails (`price_too_high`).
+  for now leaves its place to the next. A new host whose probe ends for want of door capital, or because the
+  door could not check its voucher, after the lease was opened is probed again a day later. A probe tick above 0.02 USDC fails (`price_too_high`).
 - **Listed.** `GET <door>/v1/hosts` shows the state (`probing`, `listed`, `hidden`, `dropped`) and the
   record. Listed hosts are re-probed daily. Two host-side lease failures in a row (`boot_failed`, refused,
   unreachable) or a failed probe hide the host until a probe passes; three failed probes in a row drop it,

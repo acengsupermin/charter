@@ -626,7 +626,7 @@ test('a round gives its places to hosts it can probe, the oldest first', async (
   }
 });
 
-for (const [name, tickError] of [['no capital', new CapitalCapError('h')], ['a deposit under way', new DepositPendingError('h')]] as const) {
+for (const [name, tickError] of [['no capital', new CapitalCapError('h')], ['a deposit under way', new DepositPendingError('h')], ['a voucher not checked', new NotCheckedError()]] as const) {
   test(`a new host whose probe ends with ${name} after the open has had its first probe and waits a day`, async (t) => {
     const reg = newRegistry();
     const id = idIn(reg, 'https://a.example', 1);
@@ -653,31 +653,25 @@ for (const [name, tickError] of [['no capital', new CapitalCapError('h')], ['a d
   });
 }
 
-test('a listed host whose probe ends with no capital after the open stays due', async (t) => {
-  const reg = newRegistry();
-  const id = idIn(reg, 'https://a.example', 1);
+test('a listed or hidden host whose probe ends without a result after the open stays due', async (t) => {
   const last = NOW - 2 * 86_400_000;
-  reg.probeResult(id, true, last);
-  const d = doorRounds(t, reg, { apiOf: () => fakeHost({ tickError: new CapitalCapError('h') }).api });
-  try {
-    await d.settle();
-    assert.equal(reg.get(id)!.probes.lastAt, last);
-    assert.equal(reg.get(id)!.state, 'listed');
-  } finally {
-    d.stop();
-  }
-});
-
-test('a probe the door could not check leaves a new host due', async (t) => {
-  const reg = newRegistry();
-  const id = idIn(reg, 'https://a.example', 1);
-  const d = doorRounds(t, reg, { apiOf: () => fakeHost({ tickError: new NotCheckedError() }).api });
-  try {
-    await d.settle();
-    assert.equal(reg.get(id)!.probes.lastAt, undefined);
-    assert.equal(reg.firstProbesToday(NOW), 1);
-  } finally {
-    d.stop();
+  for (const tickError of [new CapitalCapError('h'), new NotCheckedError()]) {
+    for (const passed of [true, false]) {
+      const reg = newRegistry();
+      const id = idIn(reg, 'https://a.example', 1);
+      reg.probeResult(id, passed, last);
+      const before = reg.get(id)!;
+      const d = doorRounds(t, reg, { apiOf: () => fakeHost({ tickError }).api });
+      try {
+        await d.settle();
+        assert.ok(d.logs.some((l) => l.includes('a.example')), 'it was probed');
+        assert.deepEqual(reg.get(id)!.probes, before.probes);
+        assert.equal(reg.get(id)!.state, before.state);
+      } finally {
+        d.stop();
+        t.mock.timers.reset();
+      }
+    }
   }
 });
 

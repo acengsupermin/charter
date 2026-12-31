@@ -155,7 +155,7 @@ test('a host that was never probed and not heard from for FORGET_AFTER_MS may be
   assert.equal(reg.get(silent)!.registeredAt, late);
 });
 
-test('probeUnfunded: a new host is due again after a day, and nothing else is noted', () => {
+test('probeWithoutResult: a new host is due again after a day, and nothing else is noted', () => {
   const { reg, file } = registry();
   const fresh = add(reg, 'fresh');
   const listed = add(reg, 'listed');
@@ -163,7 +163,7 @@ test('probeUnfunded: a new host is due again after a day, and nothing else is no
   reg.probeResult(listed, true, T0 - DAY);
   HostRegistry.drop(file, dropped, T0);
   const before = reg.get(fresh)!;
-  for (const id of [fresh, listed, dropped]) reg.probeUnfunded(id, T0);
+  for (const id of [fresh, listed, dropped]) reg.probeWithoutResult(id, T0);
   assert.deepEqual(reg.get(fresh), { ...before, probes: { ...before.probes, lastAt: T0 } });
   assert.equal(reg.get(listed)!.probes.lastAt, T0 - DAY, 'a listed host stays due');
   assert.equal(reg.get(dropped)!.probes.lastAt, undefined);

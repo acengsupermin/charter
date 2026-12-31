@@ -97,7 +97,7 @@ export interface HostRecord {
     passed: number;
     failed: number;
     consecutiveFailed: number;
-    /** Epoch ms of the last probe's result, or of a new host's probe that ended without one for want of door capital. */
+    /** Epoch ms of the last probe's result, or of a new host's probe that ended without one for a reason of the door's own. */
     lastAt?: number;
     lastFailedAt?: number;
   };
@@ -314,8 +314,8 @@ export class HostRegistry {
     });
   }
 
-  /** A new host's probe ended for want of door capital after the host was asked to open: it is due again after PROBE_EVERY_MS. A listed or hidden host stays due. */
-  probeUnfunded(hostId: string, now: number): void {
+  /** A new host's probe ended without a result, for a reason of the door's own, after the host was asked to open: it is due again after PROBE_EVERY_MS. A listed or hidden host stays due. */
+  probeWithoutResult(hostId: string, now: number): void {
     this.refreshDrops();
     this.update(hostId, (r) => {
       if (r.state === 'probing') r.probes.lastAt = now;
