@@ -177,6 +177,8 @@ export class DoorLedger {
   /** How often each sum began anew since the start: a loss is credited back only to the sums it was added to. */
   private unpaidBegun = 0;
   private timeoutsBegun = 0;
+  /** The last day ahead of the clock that the log has named (`areOf`). */
+  private aheadNoted = '';
 
   constructor(
     private readonly file: string,
@@ -369,15 +371,25 @@ export class DoorLedger {
     this.unblocked = m;
   }
 
+  /** `stands`, with one line in the log for each day whose sums are used before it has come by this clock. */
+  private areOf(stored: string, at: number): boolean {
+    if (!stands(stored, at)) return false;
+    if (stored > utcDay(at) && stored !== this.aheadNoted) {
+      this.aheadNoted = stored;
+      console.error(`charter-door: the sums on record are of ${stored}, ahead of this clock. They count until that day is over`);
+    }
+    return true;
+  }
+
   /** Micro-USDC the door spent that no renter paid for, in the UTC day of `at` (epoch ms). */
   unpaidToday(at: number): Micro {
-    return stands(this.unpaid.day, at) ? this.unpaid.micro : 0n;
+    return this.areOf(this.unpaid.day, at) ? this.unpaid.micro : 0n;
   }
 
   /** Adds door spend no renter paid for (an open, a free read, a loss) to the UTC day of `at`, or to the next one if that has begun. Kept across a restart. */
   addUnpaid(amount: Micro, at: number): void {
     if (amount <= 0n) return;
-    if (stands(this.unpaid.day, at)) return this.writeUnpaid({ day: this.unpaid.day, micro: this.unpaid.micro + amount });
+    if (this.areOf(this.unpaid.day, at)) return this.writeUnpaid({ day: this.unpaid.day, micro: this.unpaid.micro + amount });
     noteAhead(this.unpaidFile, this.unpaid.day, at);
     this.unpaidBegun++;
     this.writeUnpaid({ day: utcDay(at), micro: amount });
@@ -416,7 +428,7 @@ export class DoorLedger {
 
   /** Deposit timeouts of this host in the UTC day of `at` (epoch ms). */
   depositTimeoutsToday(hostId: string, at: number): number {
-    return stands(this.depositTimeouts.day, at) ? (this.depositTimeouts.hosts.get(hostId) ?? 0) : 0;
+    return this.areOf(this.depositTimeouts.day, at) ? (this.depositTimeouts.hosts.get(hostId) ?? 0) : 0;
   }
 
   /** Counts a deposit timeout of this host in the UTC day of `at` and returns that day's count. Kept across a restart. */
@@ -430,7 +442,7 @@ export class DoorLedger {
 
   /** Door-wide `deposit_timeout` spend in the UTC day of `at` (epoch ms), net of lapses credited back that day. */
   depositTimeoutSpendToday(at: number): Micro {
-    return stands(this.depositTimeouts.day, at) ? this.depositTimeouts.micro : 0n;
+    return this.areOf(this.depositTimeouts.day, at) ? this.depositTimeouts.micro : 0n;
   }
 
   private addDepositTimeoutSpend(amount: Micro, at: number): void {
@@ -442,7 +454,7 @@ export class DoorLedger {
 
   /** Starts the deposit-timeout counts afresh when those on record are not of `at` (`stands`). */
   private depositTimeoutDay(at: number): void {
-    if (stands(this.depositTimeouts.day, at)) return;
+    if (this.areOf(this.depositTimeouts.day, at)) return;
     noteAhead(this.depositTimeoutsFile, this.depositTimeouts.day, at);
     this.timeoutsBegun++;
     this.depositTimeouts = { day: utcDay(at), hosts: new Map(), micro: 0n };
@@ -458,7 +470,7 @@ export class DoorLedger {
 
   /** What this host's refused ticks cost the door in the UTC day of `at` (epoch ms). */
   hostLossToday(hostId: string, at: number): Micro {
-    return stands(this.hostLoss.day, at) ? (this.hostLoss.hosts.get(hostId) ?? 0n) : 0n;
+    return this.areOf(this.hostLoss.day, at) ? (this.hostLoss.hosts.get(hostId) ?? 0n) : 0n;
   }
 
   /**
@@ -476,7 +488,7 @@ export class DoorLedger {
   /** Adds a host_refused loss to that host's UTC day of `at`, or to the next one if that has begun. Kept across a restart. */
   private addHostLoss(hostId: string, amount: Micro, at: number, event = this.hostLoss.event): void {
     if (amount <= 0n) return;
-    const same = stands(this.hostLoss.day, at);
+    const same = this.areOf(this.hostLoss.day, at);
     if (!same) noteAhead(this.hostLossFile, this.hostLoss.day, at);
     const day = same ? this.hostLoss.day : utcDay(at);
     const hosts = new Map(same ? this.hostLoss.hosts : []);

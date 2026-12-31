@@ -24,6 +24,7 @@ function books(t: TestContext): { file: string; ledger: DoorLedger } {
 }
 
 test('unpaid spend of the day before is added to the sums of the day that has begun', (t) => {
+  t.mock.method(console, 'error', () => undefined);
   const { file, ledger } = books(t);
   ledger.addUnpaid(700n, TODAY);
   ledger.addUnpaid(50n, BEFORE);
@@ -35,6 +36,7 @@ test('unpaid spend of the day before is added to the sums of the day that has be
 });
 
 test("a host's loss of the day before is added to the sums of the day that has begun", (t) => {
+  t.mock.method(console, 'error', () => undefined);
   const { file, ledger } = books(t);
   ledger.loss(LEASE, 700n, 'host_refused', TODAY);
   ledger.loss(LEASE, 50n, 'host_refused', BEFORE);
@@ -45,6 +47,7 @@ test("a host's loss of the day before is added to the sums of the day that has b
 });
 
 test('a deposit timeout of the day before is added to the counts of the day that has begun', (t) => {
+  t.mock.method(console, 'error', () => undefined);
   const { file, ledger } = books(t);
   assert.equal(ledger.countDepositTimeout(HOST, TODAY), 1);
   ledger.loss(LEASE, 700n, 'deposit_timeout', TODAY);
@@ -72,6 +75,7 @@ test('a later day starts new sums', (t) => {
 });
 
 test('a lapsed deposit is credited to the sums its loss was added to', (t) => {
+  t.mock.method(console, 'error', () => undefined);
   const { ledger } = books(t);
   ledger.addUnpaid(700n, TODAY);
   ledger.countDepositTimeout('0x' + '9'.repeat(40), TODAY);
@@ -136,4 +140,24 @@ test('an amount claimed on a day that is over is noted and not counted', (t) => 
   const again = new DoorLedger(file);
   again.hostClaimed(HOST, 50n, TODAY, 2, TODAY);
   assert.equal(again.hostLossToday(HOST, TODAY), 700n, 'event 2 was taken');
+});
+
+test('sums of the day after today are used with one line in the log for that day', (t) => {
+  const log = t.mock.method(console, 'error', () => undefined);
+  const { file, ledger } = books(t);
+  ledger.addUnpaid(700n, TODAY);
+  ledger.loss(LEASE, 700n, 'host_refused', TODAY);
+  ledger.unpaidToday(TODAY);
+  assert.equal(log.mock.callCount(), 0);
+  ledger.addUnpaid(1n, BEFORE);
+  ledger.addUnpaid(1n, BEFORE);
+  ledger.unpaidToday(BEFORE);
+  ledger.hostLossToday(HOST, BEFORE);
+  assert.equal(log.mock.callCount(), 1);
+  assert.match(String(log.mock.calls[0]!.arguments[0]), /2026-12-28.*ahead of this clock/);
+  assert.equal(new DoorLedger(file).unpaidToday(BEFORE), 702n);
+  assert.equal(log.mock.callCount(), 2, 'a door that starts again says it again');
+  ledger.addUnpaid(1n, TODAY + DAY);
+  ledger.unpaidToday(TODAY);
+  assert.equal(log.mock.callCount(), 3, 'another day');
 });
