@@ -155,6 +155,9 @@ async function main(): Promise<void> {
   const allowAddressRaw = env.CHARTER_ALLOW_ADDRESS?.trim();
   if (allowAddressRaw && !/^0x[0-9a-fA-F]{40}$/.test(allowAddressRaw)) throw new Error('CHARTER_ALLOW_ADDRESS must be a 0x address (40 hex characters)');
   const allowances = new AllowanceStore(join(dataDir, 'allowances.jsonl'), Date.now);
+  const dropExpiredKeys = (): void => { try { allowances.dropExpiredKeys(); } catch (e) { console.error(`charter-door: allowances.jsonl not rewritten: ${(e as Error).message}`); } };
+  dropExpiredKeys();
+  setInterval(dropExpiredKeys, 3_600_000).unref();
 
   const largeHosts = new Set(funding.largeHosts);
   const key = payerKey(env);

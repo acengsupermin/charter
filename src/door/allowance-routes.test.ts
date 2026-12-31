@@ -20,10 +20,10 @@ const HOME = homeIdOf(NKEY);
 const LEASE = 'c'.repeat(32);
 const PAGE = 'https://charterhome.dev/allow';
 
-async function start(over: { noBiller?: boolean; noAllowances?: boolean; paid?: boolean; host?: boolean } = {}) {
+async function start(over: { noBiller?: boolean; noAllowances?: boolean; paid?: boolean; host?: boolean; maxBytes?: number } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'allow-'));
   const clock = { t: 1_000_000 };
-  const allowances = new AllowanceStore(join(dir, 'allowances.jsonl'), () => clock.t);
+  const allowances = new AllowanceStore(join(dir, 'allowances.jsonl'), () => clock.t, over.maxBytes);
   const ledger = new DoorLedger(join(dir, 'ledger.json'));
   const registry = listedRegistry(dir);
   if (over.paid !== false) {
@@ -161,6 +161,27 @@ test('a waiting allowance does not block a fresh link; an approved one does, wit
     const text = await r.text();
     assert.deepEqual(JSON.parse(text), { error: 'already_live' });
     assert.ok(!text.includes(owner.allowanceId));
+  } finally {
+    s.close();
+  }
+});
+
+test('a new allowance request waits while the log is full: 503 full, nothing stored; those on record go on', async () => {
+  const s = await start({ maxBytes: 1 });
+  try {
+    const first = await made(s);
+    const r = await s.create();
+    assert.equal(r.status, 503);
+    assert.deepEqual(await r.json(), { error: 'full' });
+    assert.equal(s.allowances.all().length, 1);
+    const owner = { 'x-allowance-token': first.ownerToken };
+    assert.equal((await s.call('GET', `/v1/allowances/${first.allowanceId}`, undefined, owner)).status, 200);
+    assert.equal((await s.call('POST', `/v1/allowances/${first.allowanceId}/permission`, permission())).status, 200);
+    assert.equal((await s.bill('POST', `/v1/biller/allowances/${first.allowanceId}`, { state: 'active', hoursPaid: 1 })).status, 200);
+    // The answers that come before it are the same as ever.
+    assert.equal((await s.create()).status, 409);
+    assert.equal((await s.create({ sshKeys: [KEY2] })).status, 404);
+    assert.equal((await s.call('POST', `/v1/allowances/${first.allowanceId}/stop`, {}, owner)).status, 200);
   } finally {
     s.close();
   }
@@ -507,6 +528,20 @@ test('keepHome is not blocked by, and never hands out, a waiting allowance someo
     const fresh = (await owner(s, g.grantId)).keepHome!;
     assert.notEqual(fresh.allowanceId, squat.allowanceId);
     assert.ok(s.allowances.tokenOk(fresh.allowanceId, fresh.ownerToken!));
+  } finally {
+    s.close();
+  }
+});
+
+test('keepHome is still offered while the allowance log is full', async () => {
+  const s = await start({ maxBytes: 1 });
+  try {
+    await made(s);
+    assert.equal(s.allowances.isFull(), true);
+    const g = await activeGrant(s, 700);
+    const k = (await owner(s, g.grantId)).keepHome!;
+    assert.equal((await owner(s, g.grantId)).keepHome!.allowanceId, k.allowanceId, 'one link, however often it is read');
+    assert.equal((await s.call('POST', `/v1/allowances/${k.allowanceId}/permission`, permission())).status, 200);
   } finally {
     s.close();
   }

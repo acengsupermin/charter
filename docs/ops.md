@@ -1157,6 +1157,14 @@ A stop takes effect at the start of the next cycle (within a minute). `grantId` 
 `status` lists. Removing `stopAll` means editing `data/stops.json` by hand. A stop on a pitch still queued
 declines it as unreadable when it reaches the front of the queue, with no model call.
 
+**The door's logs.** `grants.jsonl` and `allowances.jsonl` in the door's data dir hold one line for each change;
+the last line of an id is its state. While the records in one of them (each counted once, as it is now) need more
+than 16 MiB, the door answers `503 full` to a new pitch, or to a new allowance request. Every change to a record
+it already has is still taken, and a grant in its last 48 hours still gets its keep-home link. At its start and
+then every hour the door drops the text of pitches older than 30 days, the key lines of those among them that were
+declined, and the key lines of expired allowances, and then writes the file anew with one line for each record.
+The records themselves stay.
+
 **Judge problems.** A judge call that fails leaves the pitch queued and names the full grant id in the
 problem. An unavailable API (no connection, 429, 5xx) and an operator fault (every other 4xx but 413: an
 account out of credit, a bad key, a retired model) are never counted against the pitch, so they alert every

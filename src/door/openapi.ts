@@ -335,7 +335,7 @@ export function openApiDoc(prices: Micro[], max: Micro, usd: (m: Micro) => strin
             '400': error('The body is not a valid pitch.'),
             '409': error('already_granted: this home already has a grant.'),
             '429': error('rate_limited'),
-            '503': error('fund_closed: the fund is not taking pitches, or full: its queue is full.'),
+            '503': error('fund_closed: the fund is not taking pitches, or full: its queue or the door\'s log of grants is full; try again later.'),
           },
         },
         get: {
@@ -627,6 +627,7 @@ export function openApiDoc(prices: Micro[], max: Micro, usd: (m: Micro) => strin
             '404': error('no_home: the home has not paid its first hour yet.'),
             '409': error('already_live: this home already has an approved allowance. A waiting one does not block a fresh link.'),
             '429': error('rate_limited'),
+            '503': error('full: the door takes no new allowance requests for now; try again later. An allowance that already exists is not affected.'),
           },
         },
       },
