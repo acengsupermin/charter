@@ -53,6 +53,8 @@ export const MAX_NAME = 80;
 export const MAX_LINK = 200;
 export const MAX_FOUND_VIA = 200;
 export const PITCH_KEEP_MS = 30 * 86_400_000;
+/** New pitches wait while the records need more than this: some 800 of the longest pitches, 20,000 usual ones. */
+export const GRANTS_MAX_BYTES = 16 * 1024 * 1024;
 
 type NewPitch = { name: string; pitch: string; sshKeys: string[]; image: Grant['image']; link?: string; foundVia?: string };
 
@@ -105,10 +107,14 @@ export function validatePitch(body: unknown): { ok: true; pitch: NewPitch } | { 
 
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
 
+/** What a record needs in its file: its line, as it is now. */
+const lineBytes = (r: Grant): number => Buffer.byteLength(JSON.stringify(r)) + 1;
+
 export class GrantStore {
   private readonly grants = new Map<string, Grant>();
+  private bytes = 0;
 
-  constructor(private readonly file: string, private readonly now: () => number) {
+  constructor(private readonly file: string, private readonly now: () => number, private readonly maxBytes = GRANTS_MAX_BYTES) {
     if (!existsSync(file)) return;
     const text = readFileSync(file, 'utf8');
     for (const line of text.split('\n')) {
@@ -116,7 +122,7 @@ export class GrantStore {
       try {
         const g = JSON.parse(line) as Grant;
         if (typeof g !== 'object' || g === null || typeof g.grantId !== 'string') continue;
-        this.grants.set(g.grantId, g);
+        this.keep(g);
       } catch {
         // a torn line: skip it
       }
@@ -124,6 +130,18 @@ export class GrantStore {
     // A crash mid-write leaves a last line with no newline. Ending it here keeps the next append on a line
     // of its own, so the next record is not glued onto the fragment and lost at the following load.
     if (text.length > 0 && !text.endsWith('\n')) appendFileSync(file, '\n');
+  }
+
+  /** Every record goes in here, so that `bytes` is always the size of the records, each counted once. */
+  private keep(g: Grant): void {
+    const old = this.grants.get(g.grantId);
+    this.bytes += lineBytes(g) - (old ? lineBytes(old) : 0);
+    this.grants.set(g.grantId, g);
+  }
+
+  /** True while the records need more than the bound. It is for new records only: every change to one on record is still taken. */
+  isFull(): boolean {
+    return this.bytes > this.maxBytes;
   }
 
   private append(g: Grant): void {
@@ -149,7 +167,7 @@ export class GrantStore {
       renewedByGrantee: false,
       updatedAt: t,
     };
-    this.grants.set(g.grantId, g);
+    this.keep(g);
     this.append(g);
     return { ...g };
   }
@@ -174,7 +192,7 @@ export class GrantStore {
     const next: Grant = { ...cur };
     for (const [k, v] of Object.entries(patch)) if (v !== undefined) (next as unknown as Record<string, unknown>)[k] = v;
     next.updatedAt = this.now();
-    this.grants.set(id, next);
+    this.keep(next);
     this.append(next);
     return { ...next };
   }
@@ -218,15 +236,20 @@ export class GrantStore {
     return a.length === b.length && timingSafeEqual(a, b);
   }
 
-  /** Remove the pitch text from grants made more than 30 days ago, and rewrite the file so the text is gone from disk. */
+  /**
+   * Remove the pitch text from grants made more than 30 days ago, and the key lines of those that were declined
+   * (homeId stays), and rewrite the file so they are gone from disk.
+   */
   dropOldPitches(): void {
     const cutoff = this.now() - PITCH_KEEP_MS;
     let changed = false;
     for (const g of this.grants.values()) {
-      if (g.pitch !== undefined && g.createdAt < cutoff) {
-        delete g.pitch;
-        changed = true;
-      }
+      if (g.createdAt >= cutoff) continue;
+      const dropKeys = g.state === 'declined' && g.sshKeys?.length > 0;
+      if (g.pitch === undefined && !dropKeys) continue;
+      const { pitch: _p, ...rest } = g;
+      this.keep(dropKeys ? { ...rest, sshKeys: [] } : rest);
+      changed = true;
     }
     if (!changed) return;
     mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });

@@ -694,11 +694,16 @@ What happens next, and where to look:
   and when its free home slots change. The door fetches `GET <url>/v1/offer` (refusing a URL that resolves
   to a loopback, private or the door's own address) and answers `202 { "state": "probing" }`. The host logs only
   a refusal (`register with <door> answered <status>`, then a retry; `400 bad_url` or `bad_offer` names the
-  problem).
+  problem). An offer's `id` has at most 128 bytes, and its `images` are at most 16 names of at most 128 bytes
+  each. While 300 hosts wait for their first probe, one that the door does not know gets `503 capacity`. A host
+  that was never probed and that the door has not heard from for 30 days is asked for its offer: it stays when it
+  gives a good one, and is forgotten otherwise. It may register again (a restart of `charter-host` does).
 - **Probe.** The door opens a `charter-job-python` lease whose script hashes a nonce, deposits the probe
   channel (0.10 USDC) if there is none, pays tick 0, and passes the host when the output carries the hash
   within one interval. At most one probe per host per day; first probes are limited per day across all
-  hosts, so a new host may wait a day. A probe tick above 0.02 USDC fails (`price_too_high`).
+  hosts, the longest in line first (since its registration, or its last probe), so a new host may wait a day or more. A host that the door has no capital
+  for now leaves its place to the next. A new host whose probe ends for want of door capital, or because the
+  door could not check its voucher, after the lease was opened is probed again a day later. A probe tick above 0.02 USDC fails (`price_too_high`).
 - **Listed.** `GET <door>/v1/hosts` shows the state (`probing`, `listed`, `hidden`, `dropped`) and the
   record. Listed hosts are re-probed daily. Two host-side lease failures in a row (`boot_failed`, refused,
   unreachable) or a failed probe hide the host until a probe passes; three failed probes in a row drop it,
@@ -1151,6 +1156,14 @@ docker exec charter-fund node dist/fund/main.js status           # JSON, never t
 A stop takes effect at the start of the next cycle (within a minute). `grantId` is the 32 hex characters
 `status` lists. Removing `stopAll` means editing `data/stops.json` by hand. A stop on a pitch still queued
 declines it as unreadable when it reaches the front of the queue, with no model call.
+
+**The door's logs.** `grants.jsonl` and `allowances.jsonl` in the door's data dir hold one line for each change;
+the last line of an id is its state. While the records in one of them (each counted once, as it is now) need more
+than 16 MiB, the door answers `503 full` to a new pitch, or to a new allowance request. Every change to a record
+it already has is still taken, and a grant in its last 48 hours still gets its keep-home link. At its start and
+then every hour the door drops the text of pitches older than 30 days, the key lines of those among them that were
+declined, and the key lines of expired allowances, and then writes the file anew with one line for each record.
+The records themselves stay.
 
 **Judge problems.** A judge call that fails leaves the pitch queued and names the full grant id in the
 problem. An unavailable API (no connection, 429, 5xx) and an operator fault (every other 4xx but 413: an

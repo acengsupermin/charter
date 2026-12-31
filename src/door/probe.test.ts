@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { pythonJob } from '../jobs.js';
 import { HostError, type HostApi } from '../tenant/host-api.js';
 import type { JobSpec, Lease, Offer } from '../types.js';
-import { CapitalCapError } from './host-http.js';
-import { capitalAllocator, HostRegistry, hostIdOf } from './hosts.js';
-import { DEFAULT_PROBE_MAX_TICK, PROBE_MAX_WAIT_MS, PROBE_ROUND_MS, PROBE_SCRIPT, probeHost, startProbes } from './probe.js';
+import { CapitalBook } from './capital.js';
+import { CapitalCapError, DepositPendingError, doorPayer, NotCheckedError } from './host-http.js';
+import { capitalAllocator, FORGET_AFTER_MS, HostRegistry, hostIdOf } from './hosts.js';
+import { DEFAULT_PROBE_MAX_TICK, doorDealings, FORGET_ASKS, PROBE_MAX_WAIT_MS, PROBE_ROUND_MS, PROBE_SCRIPT, probeHost, startProbes } from './probe.js';
 
 const NONCE = '0123456789abcdef0123456789abcdef';
 const DIGEST = createHash('sha256').update(NONCE).digest('hex');
@@ -162,7 +163,7 @@ async function until(cond: () => boolean): Promise<void> {
   assert.ok(cond());
 }
 
-test('startProbes probes due hosts at once: a pass lists, a bad offer fails, a capital refusal records nothing', async () => {
+test('startProbes probes due hosts at once: a pass lists, a bad offer fails, a capital refusal is no result', async () => {
   const reg = newRegistry();
   const good = (reg.register('https://good.example', 1) as { hostId: string }).hostId;
   const bad = (reg.register('https://bad.example', 2) as { hostId: string }).hostId;
@@ -198,7 +199,7 @@ test('startProbes probes due hosts at once: a pass lists, a bad offer fails, a c
     await until(() => reg.get(good)!.state === 'listed' && reg.get(bad)!.state === 'hidden' && logs.some((l) => l.includes('broke')));
     assert.equal(reg.get(good)!.offer!.id, 'https://good.example');
     assert.equal(reg.get(broke)!.state, 'probing');
-    assert.equal(reg.get(broke)!.probes.lastAt, undefined);
+    assert.deepEqual(reg.get(broke)!.probes, { passed: 0, failed: 0, consecutiveFailed: 0, lastAt: 5_000_000 });
     assert.equal(reg.firstProbesToday(5_000_000), 3);
     assert.equal(nonces.length, 1);
     assert.match(nonces[0]!, /^[0-9a-f]{32}$/);
@@ -559,5 +560,227 @@ test("a probe's tick is said to be booked once it has ended, however it did: no 
     f.api.booked = (id, index) => void told.push([id, index, f.calls.at(-1)]);
     await probeHost(f.api, OFFER, { nonce: NONCE, probeMaxTick: DEFAULT_PROBE_MAX_TICK, ...clock() });
     assert.deepEqual(told, [['l1', 0, 'tick l1 0']]);
+  }
+});
+
+/** A door whose rounds are run one by one: `rounds(n)` runs n more, each PROBE_ROUND_MS on. */
+function doorRounds(t: TestContext, reg: HostRegistry, o: Partial<Parameters<typeof startProbes>[0]> & { apiOf: (offer: Offer) => HostApi }) {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const clock = { t: NOW };
+  const logs: string[] = [];
+  const stop = startProbes({
+    registry: reg, perDay: 10, now: () => clock.t, log: (m) => logs.push(m), sleep: async () => undefined,
+    depositFor: () => 100_000n, locked: () => 0n, probeMaxTick: DEFAULT_PROBE_MAX_TICK,
+    fetchOffer: async (url) => ({ ...OFFER, id: url }),
+    ...o,
+  });
+  const settle = async (): Promise<void> => { for (let i = 0; i < 40; i++) await new Promise((r) => setImmediate(r)); };
+  const rounds = async (n: number): Promise<void> => {
+    for (let i = 0; i < n; i++) {
+      clock.t += PROBE_ROUND_MS;
+      t.mock.timers.tick(PROBE_ROUND_MS);
+      await settle();
+    }
+  };
+  return { clock, logs, stop, settle, rounds };
+}
+
+const idIn = (reg: HostRegistry, url: string, at: number): string => (reg.register(url, at) as { hostId: string }).hostId;
+
+test('a round gives its places to hosts it can probe, the oldest first', async (t) => {
+  const reg = newRegistry();
+  const locked = new Map<string, bigint>();
+  // The tier of proven hosts is full; that of the others has room.
+  for (let i = 0; i < 20; i++) {
+    const id = idIn(reg, `https://full${i}.example`, 1);
+    reg.probeResult(id, true, NOW);
+    locked.set(id, 500_000n);
+  }
+  // Two hosts that once passed, were dropped and registered again.
+  const waiting = ['https://back0.example', 'https://back1.example'].map((url) => {
+    const id = idIn(reg, url, 2);
+    reg.probeResult(id, true, NOW - 9 * 86_400_000);
+    for (let i = 0; i < 3; i++) reg.probeResult(id, false, NOW - 5 * 86_400_000 + i);
+    reg.register(url, NOW);
+    return id;
+  });
+  const [a, b, c] = ['a', 'b', 'c'].map((n, i) => idIn(reg, `https://${n}.example`, 10 + i));
+  const opens: string[] = [];
+  const d = doorRounds(t, reg, {
+    perDay: 2,
+    depositFor: capitalAllocator({ registry: reg, locked: (id) => locked.get(id) ?? 0n, ...CAPS }),
+    locked: (id) => locked.get(id) ?? 0n,
+    apiOf: (o) => honestHost(locked, hostIdOf(o.id), opens, false),
+  });
+  try {
+    await d.settle();
+    assert.deepEqual(opens, [a, b]);
+    assert.equal(reg.firstProbesToday(NOW), 2);
+    for (const id of waiting) assert.equal(reg.get(id)!.state, 'probing');
+    assert.equal(d.logs.filter((l) => l.includes('waits for door capital')).length, 1);
+    assert.ok(d.logs.some((l) => l.includes('1 more new hosts wait for door capital')));
+    await d.rounds(2);
+    assert.equal(reg.get(c!)!.state, 'probing', 'the day has its number of first probes');
+    assert.ok(!opens.includes(c!));
+  } finally {
+    d.stop();
+  }
+});
+
+for (const [name, tickError] of [['no capital', new CapitalCapError('h')], ['a deposit under way', new DepositPendingError('h')], ['a voucher not checked', new NotCheckedError()]] as const) {
+  test(`a new host whose probe ends with ${name} after the open has had its first probe and waits a day`, async (t) => {
+    const reg = newRegistry();
+    const id = idIn(reg, 'https://a.example', 1);
+    const opens: string[] = [];
+    const d = doorRounds(t, reg, {
+      apiOf: () => {
+        const f = fakeHost({ tickError });
+        return { ...f.api, open: async (job) => (opens.push(id), f.api.open(job)) };
+      },
+    });
+    try {
+      await d.settle();
+      assert.equal(opens.length, 1);
+      assert.equal(reg.firstProbesToday(NOW), 1);
+      assert.equal(reg.get(id)!.state, 'probing');
+      await d.rounds(3);
+      assert.equal(opens.length, 1, 'not due again at the next rounds');
+      d.clock.t = NOW + 86_400_000 - PROBE_ROUND_MS;
+      await d.rounds(1);
+      assert.equal(opens.length, 2, 'due after a day');
+    } finally {
+      d.stop();
+    }
+  });
+}
+
+test('a listed or hidden host whose probe ends without a result after the open stays due', async (t) => {
+  const last = NOW - 2 * 86_400_000;
+  for (const tickError of [new CapitalCapError('h'), new NotCheckedError()]) {
+    for (const passed of [true, false]) {
+      const reg = newRegistry();
+      const id = idIn(reg, 'https://a.example', 1);
+      reg.probeResult(id, passed, last);
+      const before = reg.get(id)!;
+      const d = doorRounds(t, reg, { apiOf: () => fakeHost({ tickError }).api });
+      try {
+        await d.settle();
+        assert.ok(d.logs.some((l) => l.includes('a.example')), 'it was probed');
+        assert.deepEqual(reg.get(id)!.probes, before.probes);
+        assert.equal(reg.get(id)!.state, before.state);
+      } finally {
+        d.stop();
+        t.mock.timers.reset();
+      }
+    }
+  }
+});
+
+test('a round asks a host not heard from for its offer: one that answers stays, one that does not is forgotten', async (t) => {
+  const reg = newRegistry();
+  const [here, gone, wrong, funded, unread] = ['here', 'gone', 'wrong', 'funded', 'unread'].map((n) => idIn(reg, `https://${n}.example`, NOW - FORGET_AFTER_MS));
+  const asked: string[] = [];
+  const d = doorRounds(t, reg, {
+    depositFor: () => 'over_cap', apiOf: () => assert.fail('no host is asked for a lease'),
+    fetchOffer: async (url) => {
+      asked.push(url);
+      if (url.includes('gone')) throw new Error('no answer');
+      return url.includes('wrong') ? 'bad_offer' : { ...OFFER, id: url };
+    },
+    hasDealings: async (id) => {
+      if (id === unread) throw new Error('its folder does not read');
+      return id === funded;
+    },
+  });
+  try {
+    await d.settle();
+    assert.equal(reg.get(here!)!.offer!.id, 'https://here.example');
+    assert.equal(reg.get(here!)!.lastSeenAt, NOW);
+    assert.equal(reg.get(gone!), undefined);
+    assert.equal(reg.get(wrong!), undefined);
+    assert.ok(reg.get(funded!));
+    assert.ok(reg.get(unread!), 'kept when nobody can say');
+    assert.ok(d.logs.some((l) => l.includes('2 hosts forgotten')));
+    await d.rounds(2);
+    assert.deepEqual(asked, ['https://here.example', 'https://gone.example', 'https://wrong.example'], 'none is asked again each round, and none that is kept anyway');
+  } finally {
+    d.stop();
+  }
+});
+
+test('a round asks at most FORGET_ASKS hosts not heard from; the next rounds ask the others', async (t) => {
+  const reg = newRegistry();
+  for (let i = 0; i < FORGET_ASKS + 2; i++) idIn(reg, `https://h${i}.example`, NOW - FORGET_AFTER_MS);
+  const asked: string[] = [];
+  const d = doorRounds(t, reg, {
+    depositFor: () => 'over_cap', apiOf: () => assert.fail('no host is asked for a lease'), hasDealings: async () => false,
+    fetchOffer: async (url) => { asked.push(url); throw new Error('no answer'); },
+  });
+  try {
+    await d.settle();
+    assert.equal(asked.length, FORGET_ASKS);
+    assert.equal(reg.all().length, 2);
+    await d.rounds(1);
+    assert.equal(asked.length, FORGET_ASKS + 2);
+    assert.equal(reg.all().length, 0);
+  } finally {
+    d.stop();
+  }
+});
+
+test('the door has dealings with a host by a lease or probe, a row of capital, or any channel its files name', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dealings-'));
+  const channelDir = join(dir, 'channels');
+  const capital = new CapitalBook(join(dir, 'capital.json'));
+  const payer = doorPayer({ key: `0x${'1'.repeat(64)}`, channelDir, depositFor: () => 100_000n, atRisk: () => 0n });
+  const id = (n: number): string => String(n).repeat(64);
+  const file = (hostId: string, name: string, text: string): void => {
+    const f = join(channelDir, hostId, name);
+    mkdirSync(dirname(f), { recursive: true });
+    writeFileSync(f, text);
+  };
+  const channel = `0x${'c'.repeat(64)}`;
+  // Its capital came back: the row stays, at 0.
+  capital.deposited(id(2), 5n);
+  capital.withdrawn(id(2), 5n);
+  file(id(3), `config/${channel}.json`, '{}');
+  file(id(4), 'withdrawing.json', JSON.stringify([channel]));
+  const has = doorDealings({ lastLeaseAt: (h) => (h === id(1) ? 1 : undefined), capital, payer });
+  for (const n of [1, 2, 3, 4]) assert.equal(await has(id(n)), true, `host ${n}`);
+  assert.equal(await has(id(5)), false, 'nothing is known of it');
+  file(id(6), 'config', 'a file in place of the folder');
+  await assert.rejects(has(id(6)));
+  assert.equal(await doorDealings({ lastLeaseAt: () => undefined, capital, payer: {} })(id(5)), true, 'a payer that cannot say');
+});
+
+test('a round forgets no host when it is not told what the door has with one', async (t) => {
+  const reg = newRegistry();
+  const id = idIn(reg, 'https://a.example', NOW - FORGET_AFTER_MS);
+  const d = doorRounds(t, reg, { depositFor: () => 'over_cap', apiOf: () => assert.fail('no host is asked') });
+  try {
+    await d.settle();
+    assert.ok(reg.get(id));
+  } finally {
+    d.stop();
+  }
+});
+
+test('a round goes on past a host whose capital cannot be read, and past hosts it cannot forget', async (t) => {
+  const reg = newRegistry();
+  const odd = idIn(reg, 'https://odd.example', 1);
+  const fine = idIn(reg, 'https://fine.example', 2);
+  reg.unheard = () => { throw new Error('no unheard hosts today'); };
+  const opens: string[] = [];
+  const d = doorRounds(t, reg, {
+    hasDealings: async () => false,
+    locked: (id) => { if (id === odd) throw new Error('not a number'); return 0n; },
+    apiOf: (o) => honestHost(new Map(), hostIdOf(o.id), opens),
+  });
+  try {
+    await d.settle();
+    assert.deepEqual(opens, [fine]);
+    assert.ok(d.logs.some((l) => l.includes('not a number')));
+  } finally {
+    d.stop();
   }
 });

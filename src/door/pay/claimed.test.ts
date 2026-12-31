@@ -228,17 +228,17 @@ test("what was claimed counts against that host's day, once for each event", (t)
   const file = join(dir, LEDGER_FILE);
   const now = Date.UTC(2026, 11, 27, 12);
   const ledger = new DoorLedger(file);
-  ledger.hostClaimed(HOST, 5000n, now);
+  ledger.hostClaimed(HOST, 5000n, now, undefined, now);
   assert.equal(ledger.hostLossToday(HOST, now), 5000n);
   assert.equal(ledger.unpaidToday(now), 0n, "not the door's own spend");
-  ledger.hostClaimed(HOST, 4000n, now, 7);
-  ledger.hostClaimed(HOST, 4000n, now, 7);
+  ledger.hostClaimed(HOST, 4000n, now, 7, now);
+  ledger.hostClaimed(HOST, 4000n, now, 7, now);
   assert.equal(ledger.hostLossToday(HOST, now), 9000n);
   const again = new DoorLedger(file);
-  again.hostClaimed(HOST, 4000n, now, 7);
+  again.hostClaimed(HOST, 4000n, now, 7, now);
   assert.equal(again.hostLossToday(HOST, now), 9000n, 'also after a start');
   // One of an earlier day leaves today's count as it is.
-  again.hostClaimed(HOST, 3000n, now - 86_400_000, 8);
+  again.hostClaimed(HOST, 3000n, now - 86_400_000, 8, now);
   assert.equal(again.hostLossToday(HOST, now), 9000n);
   assert.notEqual(utcDay(now), utcDay(now - 86_400_000));
 });

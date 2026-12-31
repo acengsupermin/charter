@@ -34,6 +34,12 @@ export const PROBE_RETRY_MS = 30 * 60_000;
 /** Probe failures in a row that drop a host. */
 export const DROP_AFTER_FAILED_PROBES = 3;
 
+/** How many hosts may wait for their first probe: about a month of first probes at ten a day. A new host past them is not taken. */
+export const MAX_WAITING_HOSTS = 300;
+
+/** A host that was never probed is forgotten once the door has not heard from it for this long: 30 days. */
+export const FORGET_AFTER_MS = 30 * 86_400_000;
+
 /** Host-side lease failures in a row that hide a listed host until its next probe passes. */
 export const HIDE_AFTER_HOST_FAILURES = 2;
 
@@ -71,7 +77,7 @@ export function hostIdOf(normalizedUrl: string): string {
 }
 
 /**
- * probing: registered, no probe since. listed: last probe passed. hidden: last probe failed, or two real leases
+ * probing: registered, no probe with a result since. listed: last probe passed. hidden: last probe failed, or two real leases
  * in a row failed on the host's side. dropped: three failed probes in a row.
  */
 export type HostState = 'probing' | 'listed' | 'hidden' | 'dropped';
@@ -91,7 +97,7 @@ export interface HostRecord {
     passed: number;
     failed: number;
     consecutiveFailed: number;
-    /** Epoch ms of the last probe's result. */
+    /** Epoch ms of the last probe's result, or of a new host's probe that ended without one for a reason of the door's own. */
     lastAt?: number;
     lastFailedAt?: number;
   };
@@ -106,6 +112,16 @@ export interface HostRecord {
 /** A host that has passed a probe, ever. */
 export function isProven(r: HostRecord): boolean {
   return r.probes.passed > 0;
+}
+
+/** A new host still waiting for its first probe. One that was probed before and registered again is not one. */
+function isWaiting(r: HostRecord): boolean {
+  return r.state === 'probing' && r.probes.lastAt === undefined;
+}
+
+/** Epoch ms since when a `probing` host stands in the line of first probes: each probe puts it at the end. */
+function inLineSince(r: HostRecord): number {
+  return Math.max(r.registeredAt, r.probes.lastAt ?? 0);
 }
 
 /** finished / (finished + host failures); 1 for a host with neither. */
@@ -232,9 +248,9 @@ export class HostRegistry {
   /**
    * Adds a host, or answers the one already there. A dropped host comes back as `probing` with every counter
    * kept, its run of failed probes included: one more failed probe drops it again. One the operator dropped
-   * stays dropped.
+   * stays dropped. 'full': MAX_WAITING_HOSTS wait for their first probe, and this one is not known.
    */
-  register(url: string, now: number): { hostId: string; state: HostState } | 'bad_url' {
+  register(url: string, now: number): { hostId: string; state: HostState } | 'bad_url' | 'full' {
     const n = normalizeHostUrl(url);
     if (n === null) return 'bad_url';
     this.refreshDrops();
@@ -247,6 +263,7 @@ export class HostRegistry {
       }
       return { hostId, state: r.state };
     }
+    if ([...this.hosts.values()].filter(isWaiting).length >= MAX_WAITING_HOSTS) return 'full';
     this.hosts.set(hostId, {
       hostId, url: n, state: 'probing', registeredAt: now,
       probes: { passed: 0, failed: 0, consecutiveFailed: 0 },
@@ -300,6 +317,34 @@ export class HostRegistry {
         r.state = p.consecutiveFailed >= DROP_AFTER_FAILED_PROBES ? 'dropped' : 'hidden';
       }
     });
+  }
+
+  /** A new host's probe ended without a result, for a reason of the door's own, after the host was asked to open: it is due again after PROBE_EVERY_MS. A listed or hidden host stays due. */
+  probeWithoutResult(hostId: string, now: number): void {
+    this.refreshDrops();
+    this.update(hostId, (r) => {
+      if (r.state === 'probing') r.probes.lastAt = now;
+    });
+  }
+
+  /**
+   * Hosts still waiting for a first probe that the door has not heard from for FORGET_AFTER_MS, with no lease and
+   * no home. What the door has put into a host's channels is not known here: the caller asks before it forgets one.
+   */
+  unheard(now: number): string[] {
+    this.refreshDrops();
+    const homes = new Set(this.homes.values());
+    return [...this.hosts.values()]
+      .filter((r) => isWaiting(r) && r.leases.opened === 0 && !homes.has(r.hostId) && now - (r.lastSeenAt ?? r.registeredAt) >= FORGET_AFTER_MS)
+      .map((r) => r.hostId);
+  }
+
+  /** Forgets those of `hostIds` that are `unheard` at `now`. One may register again, as a new host. Returns how many. */
+  forget(hostIds: string[], now: number): number {
+    const gone = this.unheard(now).filter((id) => hostIds.includes(id));
+    for (const id of gone) this.hosts.delete(id);
+    if (gone.length > 0) this.save();
+    return gone.length;
   }
 
   leaseOpened(hostId: string): void {
@@ -361,8 +406,8 @@ export class HostRegistry {
   /**
    * Host ids to probe now, in order. No host is probed twice inside PROBE_EVERY_MS, except the one quick retry
    * (PROBE_RETRY_MS) after a first failed probe. Listed and hidden hosts
-   * come due daily, the longest unprobed first. First probes (`probing`) follow, oldest registration first,
-   * at most `perDay` a UTC day: the rest wait.
+   * come due daily, the longest unprobed first. First probes (`probing`) follow, the longest in line first:
+   * since its registration, or since its last probe when that is later. At most `perDay` a UTC day: the rest wait.
    */
   dueProbes(now: number, firstProbesToday: number, perDay: number): string[] {
     this.refreshDrops();
@@ -374,7 +419,7 @@ export class HostRegistry {
       .sort((a, b) => (a.probes.lastAt ?? 0) - (b.probes.lastAt ?? 0) || cmp(a.hostId, b.hostId));
     const first = hosts
       .filter((r) => r.state === 'probing')
-      .sort((a, b) => a.registeredAt - b.registeredAt || cmp(a.hostId, b.hostId))
+      .sort((a, b) => inLineSince(a) - inLineSince(b) || cmp(a.hostId, b.hostId))
       .slice(0, Math.max(0, perDay - firstProbesToday));
     return [...again, ...first].map((r) => r.hostId);
   }

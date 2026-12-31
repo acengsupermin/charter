@@ -286,8 +286,9 @@ export function openApiDoc(prices: Micro[], max: Micro, usd: (m: Micro) => strin
           },
           responses: {
             '202': json({ type: 'object', properties: { hostId: { type: 'string' }, state: { type: 'string' } }, required: ['hostId', 'state'] }, 'Registered; listed once a probe passes.'),
-            '400': error('bad_url, or bad_offer with a reason: open and status reads must be free, the tick at most the door\'s maximum, payTo an address, url the registered one.'),
+            '400': error('bad_url, or bad_offer with a reason: open and status reads must be free, the tick at most the door\'s maximum, payTo an address, url the registered one, id at most 128 bytes, images at most 16 of at most 128 bytes each.'),
             '429': error('rate_limited: 10 registrations an hour per IP, 1 per URL.'),
+            '503': error('capacity: 300 hosts wait for their first probe already. A host the door knows can still register.'),
           },
         },
       },
@@ -334,7 +335,7 @@ export function openApiDoc(prices: Micro[], max: Micro, usd: (m: Micro) => strin
             '400': error('The body is not a valid pitch.'),
             '409': error('already_granted: this home already has a grant.'),
             '429': error('rate_limited'),
-            '503': error('fund_closed: the fund is not taking pitches, or full: its queue is full.'),
+            '503': error('fund_closed: the fund is not taking pitches, or full: its queue or the door\'s log of grants is full; try again later.'),
           },
         },
         get: {
@@ -626,6 +627,7 @@ export function openApiDoc(prices: Micro[], max: Micro, usd: (m: Micro) => strin
             '404': error('no_home: the home has not paid its first hour yet.'),
             '409': error('already_live: this home already has an approved allowance. A waiting one does not block a fresh link.'),
             '429': error('rate_limited'),
+            '503': error('full: the door takes no new allowance requests for now; try again later. An allowance that already exists is not affected.'),
           },
         },
       },

@@ -21,7 +21,7 @@ import { hostFundingWaiting, HOSTS_FILE, HostRegistry, leasesTicking } from './h
 import { DoorLedger, LEDGER_FILE, offerOfSnapshot } from './ledger.js';
 import { lateSettle } from './late-settle.js';
 import { guardedPass } from './pass-guard.js';
-import { startProbes } from './probe.js';
+import { doorDealings, startProbes } from './probe.js';
 import { campaignFile, campaignSink } from './campaign.js';
 import { fileRequestSink } from './reqlog.js';
 import { blockAddresses, safeFetch } from './safe-fetch.js';
@@ -155,6 +155,9 @@ async function main(): Promise<void> {
   const allowAddressRaw = env.CHARTER_ALLOW_ADDRESS?.trim();
   if (allowAddressRaw && !/^0x[0-9a-fA-F]{40}$/.test(allowAddressRaw)) throw new Error('CHARTER_ALLOW_ADDRESS must be a 0x address (40 hex characters)');
   const allowances = new AllowanceStore(join(dataDir, 'allowances.jsonl'), Date.now);
+  const dropExpiredKeys = (): void => { try { allowances.dropExpiredKeys(); } catch (e) { console.error(`charter-door: allowances.jsonl not rewritten: ${(e as Error).message}`); } };
+  dropExpiredKeys();
+  setInterval(dropExpiredKeys, 3_600_000).unref();
 
   const largeHosts = new Set(funding.largeHosts);
   const key = payerKey(env);
@@ -262,6 +265,7 @@ async function main(): Promise<void> {
   // The refund idle window follows the longest interval of any lease this door has opened (two hours on an hourly offer).
   startClaims(claims, { log: (m) => console.log(m), idleMs: () => idleMsFor(facts.intervals()) });
   const stopProbes = startProbes({
+    hasDealings: doorDealings({ lastLeaseAt, capital: paying.capital, payer }),
     registry, apiOf, fetchOffer, depositFor, locked, probeMaxTick: funding.probeMaxTick, largeHosts, perDay: funding.probesPerDay,
     now: Date.now, log: (m) => console.log(`charter-door: ${m}`),
   });
