@@ -286,8 +286,9 @@ export function openApiDoc(prices: Micro[], max: Micro, usd: (m: Micro) => strin
           },
           responses: {
             '202': json({ type: 'object', properties: { hostId: { type: 'string' }, state: { type: 'string' } }, required: ['hostId', 'state'] }, 'Registered; listed once a probe passes.'),
-            '400': error('bad_url, or bad_offer with a reason: open and status reads must be free, the tick at most the door\'s maximum, payTo an address, url the registered one.'),
+            '400': error('bad_url, or bad_offer with a reason: open and status reads must be free, the tick at most the door\'s maximum, payTo an address, url the registered one, id at most 128 bytes, images at most 16 of at most 128 bytes each.'),
             '429': error('rate_limited: 10 registrations an hour per IP, 1 per URL.'),
+            '503': error('capacity: 300 hosts wait for their first probe already. A host the door knows can still register.'),
           },
         },
       },

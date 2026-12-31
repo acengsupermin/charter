@@ -21,7 +21,7 @@ import { hostFundingWaiting, HOSTS_FILE, HostRegistry, leasesTicking } from './h
 import { DoorLedger, LEDGER_FILE, offerOfSnapshot } from './ledger.js';
 import { lateSettle } from './late-settle.js';
 import { guardedPass } from './pass-guard.js';
-import { startProbes } from './probe.js';
+import { doorDealings, startProbes } from './probe.js';
 import { campaignFile, campaignSink } from './campaign.js';
 import { fileRequestSink } from './reqlog.js';
 import { blockAddresses, safeFetch } from './safe-fetch.js';
@@ -262,6 +262,7 @@ async function main(): Promise<void> {
   // The refund idle window follows the longest interval of any lease this door has opened (two hours on an hourly offer).
   startClaims(claims, { log: (m) => console.log(m), idleMs: () => idleMsFor(facts.intervals()) });
   const stopProbes = startProbes({
+    hasDealings: doorDealings({ lastLeaseAt, capital: paying.capital, payer }),
     registry, apiOf, fetchOffer, depositFor, locked, probeMaxTick: funding.probeMaxTick, largeHosts, perDay: funding.probesPerDay,
     now: Date.now, log: (m) => console.log(`charter-door: ${m}`),
   });
