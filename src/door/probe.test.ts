@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { pythonJob } from '../jobs.js';
 import { HostError, type HostApi } from '../tenant/host-api.js';
 import type { JobSpec, Lease, Offer } from '../types.js';
-import { CapitalCapError, DepositPendingError, NotCheckedError } from './host-http.js';
+import { CapitalBook } from './capital.js';
+import { CapitalCapError, DepositPendingError, doorPayer, NotCheckedError } from './host-http.js';
 import { capitalAllocator, FORGET_AFTER_MS, HostRegistry, hostIdOf } from './hosts.js';
-import { DEFAULT_PROBE_MAX_TICK, PROBE_MAX_WAIT_MS, PROBE_ROUND_MS, PROBE_SCRIPT, probeHost, startProbes } from './probe.js';
+import { DEFAULT_PROBE_MAX_TICK, doorDealings, FORGET_ASKS, PROBE_MAX_WAIT_MS, PROBE_ROUND_MS, PROBE_SCRIPT, probeHost, startProbes } from './probe.js';
 
 const NONCE = '0123456789abcdef0123456789abcdef';
 const DIGEST = createHash('sha256').update(NONCE).digest('hex');
@@ -675,11 +676,17 @@ test('a listed or hidden host whose probe ends without a result after the open s
   }
 });
 
-test('a round forgets hosts not heard from that the door has nothing with', async (t) => {
+test('a round asks a host not heard from for its offer: one that answers stays, one that does not is forgotten', async (t) => {
   const reg = newRegistry();
-  const [gone, funded, unread] = ['gone', 'funded', 'unread'].map((n) => idIn(reg, `https://${n}.example`, NOW - FORGET_AFTER_MS));
+  const [here, gone, wrong, funded, unread] = ['here', 'gone', 'wrong', 'funded', 'unread'].map((n) => idIn(reg, `https://${n}.example`, NOW - FORGET_AFTER_MS));
+  const asked: string[] = [];
   const d = doorRounds(t, reg, {
-    depositFor: () => 'over_cap', apiOf: () => assert.fail('no host is asked'),
+    depositFor: () => 'over_cap', apiOf: () => assert.fail('no host is asked for a lease'),
+    fetchOffer: async (url) => {
+      asked.push(url);
+      if (url.includes('gone')) throw new Error('no answer');
+      return url.includes('wrong') ? 'bad_offer' : { ...OFFER, id: url };
+    },
     hasDealings: async (id) => {
       if (id === unread) throw new Error('its folder does not read');
       return id === funded;
@@ -687,13 +694,63 @@ test('a round forgets hosts not heard from that the door has nothing with', asyn
   });
   try {
     await d.settle();
+    assert.equal(reg.get(here!)!.offer!.id, 'https://here.example');
+    assert.equal(reg.get(here!)!.lastSeenAt, NOW);
     assert.equal(reg.get(gone!), undefined);
+    assert.equal(reg.get(wrong!), undefined);
     assert.ok(reg.get(funded!));
     assert.ok(reg.get(unread!), 'kept when nobody can say');
-    assert.ok(d.logs.some((l) => l.includes('1 hosts forgotten')));
+    assert.ok(d.logs.some((l) => l.includes('2 hosts forgotten')));
+    await d.rounds(2);
+    assert.deepEqual(asked, ['https://here.example', 'https://gone.example', 'https://wrong.example'], 'none is asked again each round, and none that is kept anyway');
   } finally {
     d.stop();
   }
+});
+
+test('a round asks at most FORGET_ASKS hosts not heard from; the next rounds ask the others', async (t) => {
+  const reg = newRegistry();
+  for (let i = 0; i < FORGET_ASKS + 2; i++) idIn(reg, `https://h${i}.example`, NOW - FORGET_AFTER_MS);
+  const asked: string[] = [];
+  const d = doorRounds(t, reg, {
+    depositFor: () => 'over_cap', apiOf: () => assert.fail('no host is asked for a lease'), hasDealings: async () => false,
+    fetchOffer: async (url) => { asked.push(url); throw new Error('no answer'); },
+  });
+  try {
+    await d.settle();
+    assert.equal(asked.length, FORGET_ASKS);
+    assert.equal(reg.all().length, 2);
+    await d.rounds(1);
+    assert.equal(asked.length, FORGET_ASKS + 2);
+    assert.equal(reg.all().length, 0);
+  } finally {
+    d.stop();
+  }
+});
+
+test('the door has dealings with a host by a lease or probe, a row of capital, or any channel its files name', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dealings-'));
+  const channelDir = join(dir, 'channels');
+  const capital = new CapitalBook(join(dir, 'capital.json'));
+  const payer = doorPayer({ key: `0x${'1'.repeat(64)}`, channelDir, depositFor: () => 100_000n, atRisk: () => 0n });
+  const id = (n: number): string => String(n).repeat(64);
+  const file = (hostId: string, name: string, text: string): void => {
+    const f = join(channelDir, hostId, name);
+    mkdirSync(dirname(f), { recursive: true });
+    writeFileSync(f, text);
+  };
+  const channel = `0x${'c'.repeat(64)}`;
+  // Its capital came back: the row stays, at 0.
+  capital.deposited(id(2), 5n);
+  capital.withdrawn(id(2), 5n);
+  file(id(3), `config/${channel}.json`, '{}');
+  file(id(4), 'withdrawing.json', JSON.stringify([channel]));
+  const has = doorDealings({ lastLeaseAt: (h) => (h === id(1) ? 1 : undefined), capital, payer });
+  for (const n of [1, 2, 3, 4]) assert.equal(await has(id(n)), true, `host ${n}`);
+  assert.equal(await has(id(5)), false, 'nothing is known of it');
+  file(id(6), 'config', 'a file in place of the folder');
+  await assert.rejects(has(id(6)));
+  assert.equal(await doorDealings({ lastLeaseAt: () => undefined, capital, payer: {} })(id(5)), true, 'a payer that cannot say');
 });
 
 test('a round forgets no host when it is not told what the door has with one', async (t) => {

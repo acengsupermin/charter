@@ -3,9 +3,11 @@ import { createHash, randomBytes } from 'node:crypto';
 import { pythonJob } from '../jobs.js';
 import { HostError, type HostApi } from '../tenant/host-api.js';
 import type { Micro, Offer } from '../types.js';
+import type { CapitalBook } from './capital.js';
 import { LARGE_MAX_TICK } from './config.js';
 import { CapitalCapError, DepositPendingError, NotCheckedError, type DepositFor } from './host-http.js';
 import type { HostRecord, HostRegistry } from './hosts.js';
+import type { DoorPayer } from './pay/payer.js';
 
 /** Gap between status reads while a probe job runs. */
 export const PROBE_POLL_MS = 2000;
@@ -15,6 +17,8 @@ export const PROBE_MAX_WAIT_MS = 300_000;
 export const PROBE_ROUND_MS = 10 * 60_000;
 /** How long a full host is asked for no lease after it answered `busy`: a host keeps a record of each lease it refuses. */
 export const PROBE_BUSY_MS = 60 * 60_000;
+/** How many hosts not heard from a round asks for their offer, one after another. */
+export const FORGET_ASKS = 5;
 /** The most a probe pays for its one tick (micro-USDC), unless the door sets CHARTER_PROBE_MAX_TICK. */
 export const DEFAULT_PROBE_MAX_TICK: Micro = 10_000n;
 
@@ -76,6 +80,18 @@ export async function probeHost(
 }
 
 /**
+ * Whether the door has, or had, dealings with a host: a lease or a probe, capital (its row stays when all came back), or a
+ * channel that a file of the host names. A payer that cannot say counts as yes. Throws when the host's files do not read.
+ */
+export function doorDealings(d: {
+  lastLeaseAt: (hostId: string) => number | undefined;
+  capital: Pick<CapitalBook, 'hostIds'>;
+  payer: Pick<DoorPayer, 'knownChannels'>;
+}): (hostId: string) => Promise<boolean> {
+  return async (hostId) => d.lastLeaseAt(hostId) !== undefined || d.capital.hostIds().includes(hostId) || (await d.payer.knownChannels?.(hostId))?.length !== 0;
+}
+
+/**
  * Probes due hosts (HostRegistry.dueProbes) now and every PROBE_ROUND_MS, one after another, so each sees the
  * capital the one before it locked. A round skips a host with nothing `locked` that `depositFor` answers
  * 'over_cap' for, before anything else: no first probe counted, no lease opened, nothing recorded, and a first
@@ -88,7 +104,8 @@ export async function probeHost(
  * is read each round, and it is asked for a lease again after PROBE_BUSY_MS (kept in memory only). A host still `probing` serves only the door and
  * cannot be full, so its `busy` is a failed probe that counts its first probe: it cannot hold the first-probe
  * line. A lease that closes `busy` after the open was accepted is a failed probe for any host. A round still running when the next is due is not doubled.
- * Before each round, hosts the door has not heard from (HostRegistry.unheard) and has no dealings with are forgotten.
+ * Before each round, up to FORGET_ASKS hosts the door has not heard from (HostRegistry.unheard) and has no dealings with
+ * are asked for their offer: one that gives a good one stays, the others are forgotten.
  * Returns a stop function.
  */
 export function startProbes(d: {
@@ -160,8 +177,16 @@ export function startProbes(d: {
   const forgetUnheard = async (now: number): Promise<void> => {
     if (!d.hasDealings) return;
     const none: string[] = [];
+    let asked = 0;
     for (const id of d.registry.unheard(now)) {
-      if (!(await d.hasDealings(id).catch(() => true))) none.push(id);
+      if (stopped || asked >= FORGET_ASKS) break;
+      const url = d.registry.get(id)?.url;
+      if (url === undefined || (await d.hasDealings(id).catch(() => true))) continue;
+      asked++;
+      const offer = await d.fetchOffer(url).catch(() => 'bad_offer' as const);
+      if (offer === 'bad_offer') none.push(id);
+      // Heard from now.
+      else d.registry.setOffer(id, offer, d.now());
     }
     const gone = d.registry.forget(none, now);
     if (gone > 0) d.log(`probes: ${gone} hosts forgotten, never probed and not heard from`);
