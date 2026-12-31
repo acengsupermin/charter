@@ -1,5 +1,5 @@
-import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { appendFileSync, closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import type { Micro, Offer } from '../types.js';
 import type { SleepRecord } from './sleep-record.js';
 
@@ -53,8 +53,8 @@ export interface DoorLease {
   lossAt?: number;
   /**
    * Epoch ms a `deposit_timeout` loss was credited back: its deposit lapsed unlanded, so no money moved. `losses`
-   * keeps what was booked. The unpaid total (and the deposit_timeout total) is reduced only when the lapse is seen
-   * in the same UTC day the loss was booked: the ledger keeps no earlier day's totals.
+   * keeps what was booked. The unpaid total (and the deposit_timeout total) is reduced only while it is still the one
+   * the loss was added to: the ledger keeps no earlier day's totals.
    */
   lossReversedAt?: number;
   /** The door will not pay another tick for this lease. */
@@ -109,6 +109,8 @@ export const BLOCK_MS = 24 * 3_600_000;
 /** Payment-header hashes kept, newest last. */
 export const MAX_PAYMENTS = 100_000;
 
+const DAY_MS = 24 * 3_600_000;
+
 interface Stored extends Omit<DoorLease, 'losses'> {
   losses: string;
 }
@@ -116,6 +118,20 @@ interface Stored extends Omit<DoorLease, 'losses'> {
 /** The UTC day of an epoch ms, as YYYY-MM-DD. */
 export function utcDay(at: number): string {
   return new Date(at).toISOString().slice(0, 10);
+}
+
+/**
+ * Whether the sums of a stored day are those of `at`: it is that day, or the one before. A call that began before
+ * midnight is counted into the day that has begun, and takes nothing away. For any other time they begin anew, also
+ * when the stored day is further ahead: a clock was then wrong, and the caps have to work again at once.
+ */
+function stands(stored: string, at: number): boolean {
+  return stored === utcDay(at) || stored === utcDay(at + DAY_MS);
+}
+
+/** Says so in the log when sums that begin anew at `at` were of a day ahead of it. */
+function noteAhead(file: string, stored: string, at: number): void {
+  if (stored > utcDay(at)) console.error(`charter-door: ${basename(file)} had the sums of ${stored}, ahead of this clock. They begin anew on ${utcDay(at)}`);
 }
 
 /** The leases of a ledger file's text. */
@@ -157,7 +173,12 @@ export class DoorLedger {
    * Per host, the `deposit_timeout` loss whose deposit is still pending: a lapse of that host's pending deposit
    * credits it back. Cleared by the next deposit signed for the host. In memory, like the payer's pending deposits.
    */
-  private readonly awaitingLapse = new Map<string, { leaseId: string; amount: Micro; at: number }>();
+  private readonly awaitingLapse = new Map<string, { leaseId: string; amount: Micro; at: number; unpaidBegun: number; timeoutsBegun: number }>();
+  /** How often each sum began anew since the start: a loss is credited back only to the sums it was added to. */
+  private unpaidBegun = 0;
+  private timeoutsBegun = 0;
+  /** The last day ahead of the clock that the log has named (`areOf`). */
+  private aheadNoted = '';
 
   constructor(
     private readonly file: string,
@@ -266,7 +287,7 @@ export class DoorLedger {
   tickTx(leaseId: string, tx: string, at: number): void {
     try {
       const tick = this.leases.get(leaseId)?.ticksPaidByRenter ?? 0;
-      appendFileSync(join(dirname(this.file), TICK_TXS_FILE), JSON.stringify({ leaseId, tick, tx, at }) + '\n');
+      appendLine(join(dirname(this.file), TICK_TXS_FILE), JSON.stringify({ leaseId, tick, tx, at }));
     } catch {
       // Dropped on purpose.
     }
@@ -300,7 +321,7 @@ export class DoorLedger {
     else this.addUnpaid(amount, at);
     if (kind === 'deposit_timeout' && amount > 0n) {
       this.addDepositTimeoutSpend(amount, at);
-      if (hostId) this.awaitingLapse.set(hostId, { leaseId, amount, at });
+      if (hostId) this.awaitingLapse.set(hostId, { leaseId, amount, at, unpaidBegun: this.unpaidBegun, timeoutsBegun: this.timeoutsBegun });
     }
     this.update(leaseId, (l) => {
       l.losses += amount;
@@ -327,7 +348,7 @@ export class DoorLedger {
   unblock(payer: string, at: number): void {
     if (!/^0x[0-9a-fA-F]{40}$/.test(payer)) throw new Error('unblock needs a 0x address of 40 hex digits');
     mkdirSync(dirname(this.unblocksFile), { recursive: true, mode: 0o700 });
-    appendFileSync(this.unblocksFile, `${payer.toLowerCase()} ${at}\n`, { mode: 0o600 });
+    appendLine(this.unblocksFile, `${payer.toLowerCase()} ${at}`, 0o600);
     this.refreshUnblocks();
   }
 
@@ -350,16 +371,28 @@ export class DoorLedger {
     this.unblocked = m;
   }
 
-  /** Micro-USDC the door spent that no renter paid for, in the UTC day of `at` (epoch ms). */
-  unpaidToday(at: number): Micro {
-    return this.unpaid.day === utcDay(at) ? this.unpaid.micro : 0n;
+  /** `stands`, with one line in the log for each day whose sums are used before it has come by this clock. */
+  private areOf(stored: string, at: number): boolean {
+    if (!stands(stored, at)) return false;
+    if (stored > utcDay(at) && stored !== this.aheadNoted) {
+      this.aheadNoted = stored;
+      console.error(`charter-door: the sums on record are of ${stored}, ahead of this clock. They count until that day is over`);
+    }
+    return true;
   }
 
-  /** Adds door spend no renter paid for (an open, a free read, a loss) to the UTC day of `at`. Kept across a restart. */
+  /** Micro-USDC the door spent that no renter paid for, in the UTC day of `at` (epoch ms). */
+  unpaidToday(at: number): Micro {
+    return this.areOf(this.unpaid.day, at) ? this.unpaid.micro : 0n;
+  }
+
+  /** Adds door spend no renter paid for (an open, a free read, a loss) to the UTC day of `at`, or to the next one if that has begun. Kept across a restart. */
   addUnpaid(amount: Micro, at: number): void {
     if (amount <= 0n) return;
-    const day = utcDay(at);
-    this.writeUnpaid({ day, micro: (this.unpaid.day === day ? this.unpaid.micro : 0n) + amount });
+    if (this.areOf(this.unpaid.day, at)) return this.writeUnpaid({ day: this.unpaid.day, micro: this.unpaid.micro + amount });
+    noteAhead(this.unpaidFile, this.unpaid.day, at);
+    this.unpaidBegun++;
+    this.writeUnpaid({ day: utcDay(at), micro: amount });
   }
 
   private writeUnpaid(u: { day: string; micro: Micro }): void {
@@ -377,8 +410,7 @@ export class DoorLedger {
 
   /**
    * This host's pending deposit lapsed unlanded at `at`: no money moved. When a `deposit_timeout` loss waits on
-   * it, that amount comes back out of the unpaid spend of the UTC day it was booked in (if that is still the day
-   * counted), and the lease is marked `lossReversedAt`. Once per loss.
+   * it, that amount comes back out of the unpaid spend it was added to (if that has not begun anew since), and the lease is marked `lossReversedAt`. Once per loss.
    */
   depositLapsed(hostId: string, at: number): void {
     const w = this.awaitingLapse.get(hostId);
@@ -386,18 +418,17 @@ export class DoorLedger {
     if (!w) return;
     const l = this.leases.get(w.leaseId);
     if (!l || l.lossKind !== 'deposit_timeout' || l.lossReversedAt !== undefined) return;
-    const day = utcDay(w.at);
-    if (this.unpaid.day === day) {
+    if (this.unpaidBegun === w.unpaidBegun) {
       const micro = this.unpaid.micro > w.amount ? this.unpaid.micro - w.amount : 0n;
-      this.writeUnpaid({ day, micro });
+      this.writeUnpaid({ day: this.unpaid.day, micro });
     }
-    if (this.depositTimeouts.day === day) this.addDepositTimeoutSpend(-w.amount, w.at);
+    if (this.timeoutsBegun === w.timeoutsBegun) this.addDepositTimeoutSpend(-w.amount, w.at);
     this.update(w.leaseId, (r) => void (r.lossReversedAt = at));
   }
 
   /** Deposit timeouts of this host in the UTC day of `at` (epoch ms). */
   depositTimeoutsToday(hostId: string, at: number): number {
-    return this.depositTimeouts.day === utcDay(at) ? (this.depositTimeouts.hosts.get(hostId) ?? 0) : 0;
+    return this.areOf(this.depositTimeouts.day, at) ? (this.depositTimeouts.hosts.get(hostId) ?? 0) : 0;
   }
 
   /** Counts a deposit timeout of this host in the UTC day of `at` and returns that day's count. Kept across a restart. */
@@ -411,7 +442,7 @@ export class DoorLedger {
 
   /** Door-wide `deposit_timeout` spend in the UTC day of `at` (epoch ms), net of lapses credited back that day. */
   depositTimeoutSpendToday(at: number): Micro {
-    return this.depositTimeouts.day === utcDay(at) ? this.depositTimeouts.micro : 0n;
+    return this.areOf(this.depositTimeouts.day, at) ? this.depositTimeouts.micro : 0n;
   }
 
   private addDepositTimeoutSpend(amount: Micro, at: number): void {
@@ -421,10 +452,12 @@ export class DoorLedger {
     this.saveDepositTimeouts();
   }
 
-  /** Starts the deposit-timeout counts afresh when `at` is in a new UTC day. */
+  /** Starts the deposit-timeout counts afresh when those on record are not of `at` (`stands`). */
   private depositTimeoutDay(at: number): void {
-    const day = utcDay(at);
-    if (this.depositTimeouts.day !== day) this.depositTimeouts = { day, hosts: new Map(), micro: 0n };
+    if (this.areOf(this.depositTimeouts.day, at)) return;
+    noteAhead(this.depositTimeoutsFile, this.depositTimeouts.day, at);
+    this.timeoutsBegun++;
+    this.depositTimeouts = { day: utcDay(at), hosts: new Map(), micro: 0n };
   }
 
   private saveDepositTimeouts(): void {
@@ -437,25 +470,28 @@ export class DoorLedger {
 
   /** What this host's refused ticks cost the door in the UTC day of `at` (epoch ms). */
   hostLossToday(hostId: string, at: number): Micro {
-    return this.hostLoss.day === utcDay(at) ? (this.hostLoss.hosts.get(hostId) ?? 0n) : 0n;
+    return this.areOf(this.hostLoss.day, at) ? (this.hostLoss.hosts.get(hostId) ?? 0n) : 0n;
   }
 
   /**
    * The chain has `amount` more on a channel of this host than was booked: a host_refused loss of that host's day, on no lease. `event`: its number in
    * the key program's log (docs/ops.md), and one that is not above the last one taken counts nothing.
+   * `at` is the time of the event, which may be long ago, and `now` the clock's: unlike a loss that is booked just now, one of a day that is over is noted and not counted.
    */
-  hostClaimed(hostId: string, amount: Micro, at: number, event?: number): void {
+  hostClaimed(hostId: string, amount: Micro, at: number, event?: number, now = Date.now()): void {
     if (event !== undefined && event <= (this.hostLoss.event ?? 0)) return;
     // Of a day that is over, there is nothing left to count.
-    if (utcDay(at) >= this.hostLoss.day) this.addHostLoss(hostId, amount, at, event);
+    if (utcDay(at) >= utcDay(now)) this.addHostLoss(hostId, amount, Math.min(at, now), event);
     else if (event !== undefined) this.saveHostLoss({ ...this.hostLoss, event });
   }
 
-  /** Adds a host_refused loss to that host's UTC day of `at`. Kept across a restart. */
+  /** Adds a host_refused loss to that host's UTC day of `at`, or to the next one if that has begun. Kept across a restart. */
   private addHostLoss(hostId: string, amount: Micro, at: number, event = this.hostLoss.event): void {
     if (amount <= 0n) return;
-    const day = utcDay(at);
-    const hosts = new Map(this.hostLoss.day === day ? this.hostLoss.hosts : []);
+    const same = this.areOf(this.hostLoss.day, at);
+    if (!same) noteAhead(this.hostLossFile, this.hostLoss.day, at);
+    const day = same ? this.hostLoss.day : utcDay(at);
+    const hosts = new Map(same ? this.hostLoss.hosts : []);
     hosts.set(hostId, (hosts.get(hostId) ?? 0n) + amount);
     this.saveHostLoss({ day, hosts, ...(event === undefined ? {} : { event }) });
   }
@@ -484,7 +520,7 @@ export class DoorLedger {
     if (this.payments.has(hash)) return;
     this.payments.add(hash);
     mkdirSync(dirname(this.paymentsFile), { recursive: true, mode: 0o700 });
-    appendFileSync(this.paymentsFile, `${hash}\n`, { mode: 0o600 });
+    appendLine(this.paymentsFile, hash, 0o600);
     this.paymentLines++;
     if (this.payments.size > this.maxPayments) this.payments.delete(this.payments.values().next().value!);
     if (this.paymentLines > this.maxPayments * 2) {
@@ -541,5 +577,27 @@ function readIfThere(file: string): string | undefined {
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw e;
+  }
+}
+
+/** Adds a line to a file. A last line that was torn is ended first, in the same write, so that this one stands alone. */
+function appendLine(file: string, line: string, mode?: number): void {
+  appendFileSync(file, `${endsTorn(file) ? '\n' : ''}${line}\n`, { mode });
+}
+
+function endsTorn(file: string): boolean {
+  let fd: number;
+  try {
+    fd = openSync(file, 'r');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw e;
+  }
+  try {
+    const { size } = fstatSync(fd);
+    const last = Buffer.alloc(1);
+    return size > 0 && readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 0x0a;
+  } finally {
+    closeSync(fd);
   }
 }
