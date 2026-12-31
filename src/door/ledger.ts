@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import type { Micro, Offer } from '../types.js';
 import type { SleepRecord } from './sleep-record.js';
@@ -285,7 +285,7 @@ export class DoorLedger {
   tickTx(leaseId: string, tx: string, at: number): void {
     try {
       const tick = this.leases.get(leaseId)?.ticksPaidByRenter ?? 0;
-      appendFileSync(join(dirname(this.file), TICK_TXS_FILE), JSON.stringify({ leaseId, tick, tx, at }) + '\n');
+      appendLine(join(dirname(this.file), TICK_TXS_FILE), JSON.stringify({ leaseId, tick, tx, at }));
     } catch {
       // Dropped on purpose.
     }
@@ -346,7 +346,7 @@ export class DoorLedger {
   unblock(payer: string, at: number): void {
     if (!/^0x[0-9a-fA-F]{40}$/.test(payer)) throw new Error('unblock needs a 0x address of 40 hex digits');
     mkdirSync(dirname(this.unblocksFile), { recursive: true, mode: 0o700 });
-    appendFileSync(this.unblocksFile, `${payer.toLowerCase()} ${at}\n`, { mode: 0o600 });
+    appendLine(this.unblocksFile, `${payer.toLowerCase()} ${at}`, 0o600);
     this.refreshUnblocks();
   }
 
@@ -508,7 +508,7 @@ export class DoorLedger {
     if (this.payments.has(hash)) return;
     this.payments.add(hash);
     mkdirSync(dirname(this.paymentsFile), { recursive: true, mode: 0o700 });
-    appendFileSync(this.paymentsFile, `${hash}\n`, { mode: 0o600 });
+    appendLine(this.paymentsFile, hash, 0o600);
     this.paymentLines++;
     if (this.payments.size > this.maxPayments) this.payments.delete(this.payments.values().next().value!);
     if (this.paymentLines > this.maxPayments * 2) {
@@ -565,5 +565,27 @@ function readIfThere(file: string): string | undefined {
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw e;
+  }
+}
+
+/** Adds a line to a file. A last line that was torn is ended first, in the same write, so that this one stands alone. */
+function appendLine(file: string, line: string, mode?: number): void {
+  appendFileSync(file, `${endsTorn(file) ? '\n' : ''}${line}\n`, { mode });
+}
+
+function endsTorn(file: string): boolean {
+  let fd: number;
+  try {
+    fd = openSync(file, 'r');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw e;
+  }
+  try {
+    const { size } = fstatSync(fd);
+    const last = Buffer.alloc(1);
+    return size > 0 && readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 0x0a;
+  } finally {
+    closeSync(fd);
   }
 }
