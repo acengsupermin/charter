@@ -713,7 +713,7 @@ export function doorApp(deps: DoorDeps): express.Express {
       const v = validatePitch(req.body);
       if (!v.ok) return void res.status(400).json({ error: v.error });
       if (grants.homeIdGranted(homeIdOf(v.pitch.sshKeys))) return void res.status(409).json({ error: 'already_granted' });
-      if (grants.queued().length >= QUEUE_CAP) return void res.status(503).json({ error: 'full' });
+      if (grants.queued().length >= QUEUE_CAP || grants.isFull()) return void res.status(503).json({ error: 'full' });
       const token = randomBytes(32).toString('hex');
       const g = grants.add(v.pitch, token);
       res.status(201).json({ grantId: g.grantId, grantToken: token, state: g.state, next: `/v1/grants/${g.grantId}` });
