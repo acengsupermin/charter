@@ -171,6 +171,8 @@ const lineBytes = (r: Allowance): number => Buffer.byteLength(JSON.stringify(r))
 export class AllowanceStore {
   private readonly items = new Map<string, Allowance>();
   private bytes = 0;
+  /** Key lines were dropped here and the file still has them: true until a rewrite succeeds. */
+  private rewriteDue = false;
 
   constructor(private readonly file: string, private readonly now: () => number, private readonly maxBytes = ALLOWANCES_MAX_BYTES) {
     if (!existsSync(file)) return;
@@ -300,17 +302,17 @@ export class AllowanceStore {
 
   /** Remove the key lines of expired allowances (nobody approved them; homeId stays), and rewrite the file with one line for each record. */
   dropExpiredKeys(): void {
-    let changed = false;
     for (const a of this.items.values()) {
       if (a.state !== 'expired' || !(a.sshKeys?.length > 0)) continue;
       this.keep({ ...a, sshKeys: [] });
-      changed = true;
+      this.rewriteDue = true;
     }
-    if (!changed) return;
+    if (!this.rewriteDue) return;
     mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
     const tmp = `${this.file}.tmp`;
     writeFileSync(tmp, [...this.items.values()].map((a) => JSON.stringify(a)).join('\n') + '\n', { mode: 0o600 });
     renameSync(tmp, this.file);
+    this.rewriteDue = false;
   }
 }
 

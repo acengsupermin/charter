@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdtempSync, readFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ALLOWANCES_MAX_BYTES, AllowanceStore, BadMove, EXPIRE_MS, billerView, ownerView, pageView, permissionKey, validatePermission, validateRequest } from './allowances.js';
@@ -314,4 +314,21 @@ test('dropExpiredKeys drops the key lines of expired allowances, writes the file
     assert.deepEqual([x.get(waiting.allowanceId), x.get(ended.allowanceId)], others);
     assert.equal(x.permissionHolder(ACCOUNT, perm().permission.salt), ended.allowanceId);
   }
+});
+
+test('dropExpiredKeys: a rewrite that failed is made at the next call, and then no more', () => {
+  const { s, file } = store();
+  const a = s.add(req(), 'a');
+  s.update(a.allowanceId, { state: 'expired' });
+  const before = readFileSync(file, 'utf8');
+  mkdirSync(`${file}.tmp`); // a folder in the way of the new file: the write fails
+  assert.throws(() => s.dropExpiredKeys());
+  assert.equal(readFileSync(file, 'utf8'), before, 'the old file is whole');
+  assert.throws(() => s.dropExpiredKeys(), 'still due, so tried again');
+  rmdirSync(`${file}.tmp`);
+  s.dropExpiredKeys();
+  assert.equal(readFileSync(file, 'utf8'), JSON.stringify({ ...s.get(a.allowanceId), sshKeys: [] }) + '\n');
+  const { ino } = statSync(file);
+  s.dropExpiredKeys();
+  assert.equal(statSync(file).ino, ino, 'nothing is due: the file is left alone');
 });
